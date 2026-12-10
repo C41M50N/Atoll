@@ -2339,4 +2339,84 @@ final class SpotifyLibraryTests: XCTestCase {
         XCTAssertEqual(repeatController.writtenCalls.count, 1)
         XCTAssertEqual(repeatController.writtenCalls.first?.deviceID, "device-B")
     }
+
+    func testReplacementSessionDoubleClickDuringOldPutResolvesBothClicksFromNewSnapshot() async {
+        let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
+        repeatController.currentSessionGeneration = 1
+        var appleScriptRepeating = true
+        var firstWriteStarted: CheckedContinuation<Void, Never>?
+        var releaseFirstWrite: CheckedContinuation<SpotifyPlaybackWriteResult, Never>?
+
+        repeatController.readHandler = {
+            if repeatController.currentSessionGeneration == 1 {
+                return .snapshot(SpotifyPlaybackSnapshot(
+                    repeatMode: .all,
+                    trackURI: FakeSpotifyRepeatController.defaultTrackURI,
+                    deviceID: "device-A"
+                ))
+            }
+            // Account B's Spotify player is currently `.off`, even if local AppleScript
+            // still reported repeating = true during the switch.
+            return .snapshot(SpotifyPlaybackSnapshot(
+                repeatMode: .off,
+                trackURI: FakeSpotifyRepeatController.defaultTrackURI,
+                deviceID: "device-B"
+            ))
+        }
+        repeatController.writeHandler = { mode, deviceID in
+            if deviceID == "device-A" {
+                firstWriteStarted?.resume()
+                firstWriteStarted = nil
+                return await withCheckedContinuation { continuation in
+                    releaseFirstWrite = continuation
+                }
+            }
+            return .succeeded
+        }
+
+        let controller = SpotifyController(
+            commandUpdateDelay: .zero,
+            repeatCommandDebounceDelay: .zero,
+            repeatStateSyncInterval: 0,
+            startsObservers: false,
+            commandExecutor: { _ in },
+            playbackInfoFetcher: { [self] in
+                self.makeAppleScriptDescriptor(isRepeating: appleScriptRepeating)
+            },
+            repeatController: repeatController
+        )
+
+        await controller.updatePlaybackInfo()
+        try? await Task.sleep(for: .milliseconds(25))
+
+        let started = Task {
+            await withCheckedContinuation { continuation in
+                firstWriteStarted = continuation
+            }
+        }
+        // Account A starts PUT .one and suspends.
+        let clickA = Task { await controller.toggleRepeat() }
+        await started.value
+
+        // Switch to account B while A's PUT is still in flight.
+        repeatController.currentSessionGeneration = 2
+
+        // B clicks twice, with a repeating=false AppleScript refresh in between!
+        let clickB1 = Task { await controller.toggleRepeat() }
+        try? await Task.sleep(for: .milliseconds(10))
+        appleScriptRepeating = false
+        await controller.updatePlaybackInfo()
+        let clickB2 = Task { await controller.toggleRepeat() }
+        try? await Task.sleep(for: .milliseconds(10))
+
+        // Release A's PUT; B's preflight resolves from B's `.off` snapshot + 2 clicks -> `.one`!
+        releaseFirstWrite?.resume(returning: .unavailable)
+        await clickA.value
+        await clickB1.value
+        await clickB2.value
+
+        XCTAssertEqual(repeatController.writtenCalls.count, 2)
+        XCTAssertEqual(repeatController.writtenCalls[1].deviceID, "device-B")
+        XCTAssertEqual(repeatController.writtenCalls[1].mode, .one, "Two clicks for B from B's .off snapshot must write .one")
+    }
 }
