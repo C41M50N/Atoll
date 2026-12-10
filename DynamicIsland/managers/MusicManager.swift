@@ -946,6 +946,20 @@ class MusicManager: ObservableObject {
     }
 
     @MainActor
+    private func applyShuffleState(_ isShuffled: Bool, animation: Animation? = .smooth(duration: 0.18)) {
+        guard self.isShuffled != isShuffled else { return }
+        if let animation {
+            var transaction = Transaction()
+            transaction.animation = animation
+            withTransaction(transaction) {
+                self.isShuffled = isShuffled
+            }
+        } else {
+            self.isShuffled = isShuffled
+        }
+    }
+
+    @MainActor
     private func applyRepeatMode(_ mode: RepeatMode, animation: Animation? = .smooth(duration: 0.18)) {
         guard self.repeatMode != mode else { return }
         if let animation {
@@ -1127,7 +1141,7 @@ class MusicManager: ObservableObject {
         let sourceOwnsPlaybackModes = state.bundleIdentifier == TidalAccessibility.bundleIdentifier
 
         if shuffleChanged && !sourceOwnsPlaybackModes {
-            self.isShuffled = state.isShuffled
+            self.applyShuffleState(state.isShuffled)
         }
 
         if state.bundleIdentifier != self.bundleIdentifier {
@@ -1190,7 +1204,7 @@ class MusicManager: ObservableObject {
 
             await MainActor.run {
                 guard let self else { return }
-                if let shuffled, self.isShuffled != shuffled { self.isShuffled = shuffled }
+                if let shuffled { self.applyShuffleState(shuffled) }
                 if let mode { self.applyRepeatMode(mode) }
             }
         }

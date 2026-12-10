@@ -27,7 +27,19 @@ protocol SpotifyRepeatControlling: AnyObject {
     var currentSessionGeneration: UInt64 { get }
     var canUsePlaybackAPI: Bool { get }
     func playbackState(expectedSessionGeneration: UInt64?) async -> SpotifyPlaybackReadResult
+    func availableDevices(expectedSessionGeneration: UInt64?) async -> SpotifyPlaybackDevicesResult
+    func transferPlayback(to deviceID: String, play: Bool, expectedSessionGeneration: UInt64?) async -> SpotifyPlaybackWriteResult
     func setRepeatMode(_ mode: RepeatMode, deviceID: String?, expectedSessionGeneration: UInt64?) async -> SpotifyPlaybackWriteResult
+}
+
+extension SpotifyRepeatControlling {
+    func availableDevices(expectedSessionGeneration: UInt64?) async -> SpotifyPlaybackDevicesResult {
+        .unavailable
+    }
+
+    func transferPlayback(to deviceID: String, play: Bool, expectedSessionGeneration: UInt64?) async -> SpotifyPlaybackWriteResult {
+        .unavailable
+    }
 }
 
 /// Official Spotify Web API access via OAuth 2.0 PKCE, scoped to the user's
@@ -41,7 +53,12 @@ protocol SpotifyRepeatControlling: AnyObject {
 /// publishes raw state; the settings view owns all user-facing wording.
 @MainActor
 final class SpotifyLibraryManager: ObservableObject, SpotifyRepeatControlling {
-    static let shared = SpotifyLibraryManager()
+    static let shared: SpotifyLibraryManager = {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return SpotifyLibraryManager(tokenStore: EphemeralSpotifyTokenStore())
+        }
+        return SpotifyLibraryManager()
+    }()
 
     static let redirectURI = SpotifyOAuthService.redirectURI
 
@@ -183,6 +200,50 @@ final class SpotifyLibraryManager: ObservableObject, SpotifyRepeatControlling {
         return result
     }
 
+    func availableDevices(expectedSessionGeneration: UInt64? = nil) async -> SpotifyPlaybackDevicesResult {
+        let generation = expectedSessionGeneration ?? oauth.sessionGeneration
+        guard oauth.sessionGeneration == generation else {
+            return .unavailable
+        }
+        guard canUsePlaybackAPI else {
+            return isAuthenticated ? .insufficientScope : .unavailable
+        }
+        let result = await api.availableDevices(expectedSessionGeneration: generation)
+        guard oauth.sessionGeneration == generation else {
+            return .unavailable
+        }
+        if result == .insufficientScope {
+            markInsufficientPlaybackScope(for: generation)
+        }
+        return result
+    }
+
+    func transferPlayback(
+        to deviceID: String,
+        play: Bool = false,
+        expectedSessionGeneration: UInt64? = nil
+    ) async -> SpotifyPlaybackWriteResult {
+        let generation = expectedSessionGeneration ?? oauth.sessionGeneration
+        guard oauth.sessionGeneration == generation else {
+            return .unavailable
+        }
+        guard canUsePlaybackAPI else {
+            return isAuthenticated ? .insufficientScope : .unavailable
+        }
+        let result = await api.transferPlayback(
+            to: deviceID,
+            play: play,
+            expectedSessionGeneration: generation
+        )
+        guard oauth.sessionGeneration == generation else {
+            return .unavailable
+        }
+        if result == .insufficientScope {
+            markInsufficientPlaybackScope(for: generation)
+        }
+        return result
+    }
+
     func setRepeatMode(
         _ mode: RepeatMode,
         deviceID: String? = nil,
@@ -240,4 +301,12 @@ final class SpotifyLibraryManager: ObservableObject, SpotifyRepeatControlling {
             needsReconnectForPlaybackScopes = !SpotifyOAuthService.hasPlaybackScopes(in: grantedScopes)
         }
     }
+}
+
+/// Used for `SpotifyLibraryManager.shared` when launched as an XCTest host so
+/// test runs never touch the developer's login Keychain or block on Keychain ACLs.
+private struct EphemeralSpotifyTokenStore: SpotifyTokenStoring {
+    func read(_ account: SpotifyTokenAccount) -> String? { nil }
+    @discardableResult func write(_ value: String, account: SpotifyTokenAccount) -> OSStatus { errSecSuccess }
+    @discardableResult func delete(_ account: SpotifyTokenAccount) -> OSStatus { errSecSuccess }
 }

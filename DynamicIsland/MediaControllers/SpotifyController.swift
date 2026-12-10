@@ -22,10 +22,13 @@
 
 import Combine
 import Foundation
+import os
 import SwiftUI
+import SystemConfiguration
 
 class SpotifyController: MediaControllerProtocol {
     static let bundleIdentifier = "com.spotify.client"
+    private static let repeatLogger = os.Logger(subsystem: "com.Ebullioscopic.Atoll", category: "SpotifyRepeat")
 
     // MARK: - Properties
     @Published private var playbackState: PlaybackState = PlaybackState(
@@ -47,19 +50,33 @@ class SpotifyController: MediaControllerProtocol {
     // Constant for time between command and update
     private let commandUpdateDelay: Duration
     private let repeatCommandDebounceDelay: Duration
+    private let shuffleCommandDebounceDelay: Duration
     private let repeatStateSyncInterval: TimeInterval
     private let optimisticRepeatHoldDuration: TimeInterval
+    private let optimisticShuffleHoldDuration: TimeInterval
     private let commandExecutor: (String) async -> Void
     private let playbackInfoFetcher: () async throws -> NSAppleEventDescriptor?
     private let repeatControllerProvider: @MainActor () -> any SpotifyRepeatControlling
+    private let localHostNamesProvider: () -> [String]
 
     private struct ConfirmedRepeatHold {
         let target: RepeatMode
         var holdUntil: Date
     }
 
+    private struct ConfirmedShuffleHold {
+        let target: Bool
+        var holdUntil: Date
+    }
+
     private var playbackInfoFetchGeneration: UInt64 = 0
     private var lastAppliedPlaybackInfoGeneration: UInt64 = 0
+    private var shuffleRequestGeneration: UInt64 = 0
+    private var desiredShuffleTarget: Bool?
+    private var inFlightShuffleTarget: Bool?
+    private var confirmedShuffleHold: ConfirmedShuffleHold?
+    private var shuffleWriteWorkerTask: Task<Void, Never>?
+    private var shuffleHoldReconcileTask: Task<Void, Never>?
     private var repeatRequestGeneration: UInt64 = 0
     private var lastConfirmedRepeatMode: RepeatMode = .off
     private var lastConfirmedRepeatHoldUntil: Date = .distantPast
@@ -86,6 +103,11 @@ class SpotifyController: MediaControllerProtocol {
     private var verifiedSessionTrackURI: String?
     private var verifiedDeviceID: String?
     private var verifiedSessionGeneration: UInt64?
+    /// True when `verifiedDeviceID` was discovered as an inactive local Mac
+    /// Connect device (e.g. while Spotify Desktop is paused and `GET /me/player`
+    /// returned 204), allowing one silent `PUT /me/player` (`play: false`) wake
+    /// attempt if `PUT /me/player/repeat` initially returns 404.
+    private var verifiedDeviceNeedsActivation: Bool = false
     private var hasResolvedWebAPIRepeatForCurrentRun: Bool = true
     private var confirmedRepeatHold: ConfirmedRepeatHold?
     private var isWebAPIWriteFallbackActive: Bool = false
@@ -106,20 +128,26 @@ class SpotifyController: MediaControllerProtocol {
     init(
         commandUpdateDelay: Duration = .milliseconds(25),
         repeatCommandDebounceDelay: Duration = .milliseconds(120),
+        shuffleCommandDebounceDelay: Duration = .milliseconds(80),
         repeatStateSyncInterval: TimeInterval = 3.0,
         optimisticRepeatHoldDuration: TimeInterval = 3.0,
+        optimisticShuffleHoldDuration: TimeInterval = 0.6,
         startsObservers: Bool = true,
         commandExecutor: ((String) async -> Void)? = nil,
         playbackInfoFetcher: (() async throws -> NSAppleEventDescriptor?)? = nil,
-        repeatController: (any SpotifyRepeatControlling)? = nil
+        repeatController: (any SpotifyRepeatControlling)? = nil,
+        localHostNamesProvider: (() -> [String])? = nil
     ) {
         self.commandUpdateDelay = commandUpdateDelay
         self.repeatCommandDebounceDelay = repeatCommandDebounceDelay
+        self.shuffleCommandDebounceDelay = shuffleCommandDebounceDelay
         self.repeatStateSyncInterval = repeatStateSyncInterval
         self.optimisticRepeatHoldDuration = optimisticRepeatHoldDuration
+        self.optimisticShuffleHoldDuration = optimisticShuffleHoldDuration
         self.commandExecutor = commandExecutor ?? Self.executeSpotifyCommand
         self.playbackInfoFetcher = playbackInfoFetcher ?? Self.fetchSpotifyPlaybackInfo
         self.repeatControllerProvider = { repeatController ?? SpotifyLibraryManager.shared }
+        self.localHostNamesProvider = localHostNamesProvider ?? Self.currentMacHostNames
 
         guard startsObservers else { return }
 
@@ -189,11 +217,17 @@ class SpotifyController: MediaControllerProtocol {
     }
 
     @MainActor
-    func handleWebAPIAuthStateChange(isAuthenticated: Bool, needsReconnect: Bool) {
-        isWebAPIWriteFallbackActive = false
+    private func clearVerifiedSession() {
         verifiedSessionTrackURI = nil
         verifiedDeviceID = nil
         verifiedSessionGeneration = nil
+        verifiedDeviceNeedsActivation = false
+    }
+
+    @MainActor
+    func handleWebAPIAuthStateChange(isAuthenticated: Bool, needsReconnect: Bool) {
+        isWebAPIWriteFallbackActive = false
+        clearVerifiedSession()
         bufferedSyncResultForWrite = nil
         lastRepeatSyncDate = .distantPast
 
@@ -244,6 +278,8 @@ class SpotifyController: MediaControllerProtocol {
         artworkRecheckTask?.cancel()
         canvasFetchTask?.cancel()
         artistMetadataFetchTask?.cancel()
+        shuffleWriteWorkerTask?.cancel()
+        shuffleHoldReconcileTask?.cancel()
         repeatWriteWorkerTask?.cancel()
         repeatSyncTask?.cancel()
         sessionChangeCancellable?.cancel()
@@ -265,7 +301,118 @@ class SpotifyController: MediaControllerProtocol {
     }
 
     func toggleShuffle() async {
-        await executeAndRefresh("set shuffling to not shuffling")
+        let workerToAwait: Task<Void, Never>? = await MainActor.run {
+            let target = !self.playbackState.isShuffled
+            self.shuffleRequestGeneration &+= 1
+            self.desiredShuffleTarget = target
+            self.confirmedShuffleHold = nil
+            self.shuffleHoldReconcileTask?.cancel()
+            self.shuffleHoldReconcileTask = nil
+
+            var updated = self.playbackState
+            updated.isShuffled = target
+            self.playbackState = updated
+
+            if self.shuffleWriteWorkerTask == nil {
+                self.shuffleWriteWorkerTask = Task { [weak self] in
+                    await self?.drainShuffleWriteQueue()
+                }
+            }
+
+            return self.shuffleWriteWorkerTask
+        }
+
+        await workerToAwait?.value
+    }
+
+    /// Serializes exact `set shuffling to true/false` AppleScript writes while
+    /// coalescing rapid clicks and holding the optimistic state briefly so
+    /// lagging Spotify notifications cannot flicker the shuffle button.
+    private func drainShuffleWriteQueue() async {
+        if shuffleCommandDebounceDelay > .zero {
+            do {
+                try await Task.sleep(for: shuffleCommandDebounceDelay)
+            } catch {
+                await MainActor.run {
+                    self.desiredShuffleTarget = nil
+                    self.inFlightShuffleTarget = nil
+                    self.shuffleWriteWorkerTask = nil
+                }
+                return
+            }
+        }
+
+        while true {
+            let targetToDispatch: Bool? = await MainActor.run {
+                guard let target = self.desiredShuffleTarget else {
+                    self.inFlightShuffleTarget = nil
+                    self.shuffleWriteWorkerTask = nil
+                    return nil
+                }
+                self.desiredShuffleTarget = nil
+                self.inFlightShuffleTarget = target
+                return target
+            }
+
+            guard let target = targetToDispatch else { return }
+
+            await executeCommand("set shuffling to \(target ? "true" : "false")")
+
+            let postWrite: (continueLoop: Bool, generation: UInt64) = await MainActor.run {
+                self.inFlightShuffleTarget = nil
+                if self.desiredShuffleTarget != nil {
+                    return (true, self.shuffleRequestGeneration)
+                }
+                let generation = self.shuffleRequestGeneration
+                self.shuffleWriteWorkerTask = nil
+                if self.optimisticShuffleHoldDuration > 0 {
+                    self.confirmedShuffleHold = ConfirmedShuffleHold(
+                        target: target,
+                        holdUntil: Date().addingTimeInterval(self.optimisticShuffleHoldDuration)
+                    )
+                } else {
+                    self.confirmedShuffleHold = nil
+                }
+                return (false, generation)
+            }
+
+            if postWrite.continueLoop {
+                continue
+            }
+
+            if commandUpdateDelay > .zero {
+                try? await Task.sleep(for: commandUpdateDelay)
+            }
+            await updatePlaybackInfo()
+
+            await MainActor.run {
+                guard self.shuffleRequestGeneration == postWrite.generation,
+                      self.desiredShuffleTarget == nil,
+                      self.inFlightShuffleTarget == nil,
+                      let hold = self.confirmedShuffleHold
+                else { return }
+
+                let remaining = hold.holdUntil.timeIntervalSinceNow
+                let generation = postWrite.generation
+                self.shuffleHoldReconcileTask?.cancel()
+                self.shuffleHoldReconcileTask = Task { [weak self] in
+                    if remaining > 0 {
+                        try? await Task.sleep(for: .seconds(remaining))
+                    }
+                    guard !Task.isCancelled, let self else { return }
+                    let shouldReconcile = await MainActor.run {
+                        self.shuffleRequestGeneration == generation
+                            && self.desiredShuffleTarget == nil
+                            && self.inFlightShuffleTarget == nil
+                            && self.confirmedShuffleHold != nil
+                    }
+                    if shouldReconcile {
+                        await self.updatePlaybackInfo()
+                    }
+                }
+            }
+            return
+        }
     }
 
     func toggleRepeat() async {
@@ -306,9 +453,7 @@ class SpotifyController: MediaControllerProtocol {
                 self.pendingProvisionalClickCount = 1
                 self.pendingProvisionalClickSessionGeneration = currentSession
                 self.hasResolvedWebAPIRepeatForCurrentRun = false
-                self.verifiedSessionTrackURI = nil
-                self.verifiedDeviceID = nil
-                self.verifiedSessionGeneration = nil
+                self.clearVerifiedSession()
             } else {
                 targetMode = self.playbackState.repeatMode.nextMode
                 if self.pendingProvisionalClickCount > 0
@@ -396,7 +541,13 @@ class SpotifyController: MediaControllerProtocol {
             }
 
             enum ClaimResult {
-                case dispatch(controller: any SpotifyRepeatControlling, target: RepeatMode, deviceID: String?, sessionGeneration: UInt64)
+                case dispatch(
+                    controller: any SpotifyRepeatControlling,
+                    target: RepeatMode,
+                    deviceID: String?,
+                    canActivateInactiveDevice: Bool,
+                    sessionGeneration: UInt64
+                )
                 case retryPreflight
                 case fallbackAppleScript(String)
                 case stop
@@ -421,9 +572,7 @@ class SpotifyController: MediaControllerProtocol {
                     self.inFlightRepeatTarget = nil
                     self.pendingProvisionalClickCount = 0
                     self.pendingProvisionalClickSessionGeneration = nil
-                    self.verifiedSessionTrackURI = nil
-                    self.verifiedDeviceID = nil
-                    self.verifiedSessionGeneration = nil
+                    self.clearVerifiedSession()
                     self.confirmedRepeatHold = nil
                     self.lastConfirmedRepeatHoldUntil = .distantPast
                     self.repeatWriteWorkerTask = nil
@@ -441,6 +590,7 @@ class SpotifyController: MediaControllerProtocol {
                 // background GET received insufficient scope), route the click
                 // through AppleScript fallback rather than swallowing it.
                 guard controller.canUsePlaybackAPI && !self.isWebAPIWriteFallbackActive else {
+                    Self.repeatLogger.info("Claim falling back to AppleScript: webAPIEligible=\(controller.canUsePlaybackAPI) fallbackCached=\(self.isWebAPIWriteFallbackActive)")
                     let command = self.prepareAppleScriptFallback(finalDesiredTarget: target)
                     return .fallbackAppleScript(command)
                 }
@@ -455,6 +605,8 @@ class SpotifyController: MediaControllerProtocol {
                     return .retryPreflight
                 }
 
+                let canActivateInactiveDevice = self.verifiedDeviceNeedsActivation
+                self.verifiedDeviceNeedsActivation = false
                 self.desiredRepeatTarget = nil
                 self.desiredRepeatSessionGeneration = nil
                 self.inFlightRepeatTarget = target
@@ -463,14 +615,21 @@ class SpotifyController: MediaControllerProtocol {
                     controller: controller,
                     target: target,
                     deviceID: self.verifiedDeviceID,
+                    canActivateInactiveDevice: canActivateInactiveDevice,
                     sessionGeneration: currentSession
                 )
             }
 
-            let step: (controller: any SpotifyRepeatControlling, target: RepeatMode, deviceID: String?, sessionGeneration: UInt64)
+            let step: (
+                controller: any SpotifyRepeatControlling,
+                target: RepeatMode,
+                deviceID: String?,
+                canActivateInactiveDevice: Bool,
+                sessionGeneration: UInt64
+            )
             switch claim {
-            case .dispatch(let controller, let target, let deviceID, let sessionGeneration):
-                step = (controller, target, deviceID, sessionGeneration)
+            case .dispatch(let controller, let target, let deviceID, let canActivateInactiveDevice, let sessionGeneration):
+                step = (controller, target, deviceID, canActivateInactiveDevice, sessionGeneration)
             case .retryPreflight:
                 continue
             case .fallbackAppleScript(let command):
@@ -480,11 +639,44 @@ class SpotifyController: MediaControllerProtocol {
                 return
             }
 
-            let result = await step.controller.setRepeatMode(
+            var result = await step.controller.setRepeatMode(
                 step.target,
                 deviceID: step.deviceID,
                 expectedSessionGeneration: step.sessionGeneration
             )
+
+            // If this Mac's Spotify Desktop Connect device was idle/inactive
+            // (no other device active) and Spotify returned 404 NO_ACTIVE_DEVICE,
+            // wake the device silently (`play: false`) and retry the repeat write once.
+            if result == .noActiveDevice,
+               step.canActivateInactiveDevice,
+               let deviceID = step.deviceID {
+                let stillSameSession = await MainActor.run {
+                    step.controller.currentSessionGeneration == step.sessionGeneration
+                }
+                if stillSameSession {
+                    Self.repeatLogger.info("Inactive local Mac device returned 404 on repeat PUT; attempting silent transfer wake (play=false)")
+                    let transferResult = await step.controller.transferPlayback(
+                        to: deviceID,
+                        play: false,
+                        expectedSessionGeneration: step.sessionGeneration
+                    )
+                    if transferResult == .succeeded {
+                        let sessionStillValid = await MainActor.run {
+                            step.controller.currentSessionGeneration == step.sessionGeneration
+                        }
+                        if sessionStillValid {
+                            result = await step.controller.setRepeatMode(
+                                step.target,
+                                deviceID: deviceID,
+                                expectedSessionGeneration: step.sessionGeneration
+                            )
+                        }
+                    } else if transferResult == .insufficientScope || transferResult == .premiumRequired {
+                        result = transferResult
+                    }
+                }
+            }
 
             enum PostWriteAction {
                 case continueLoop
@@ -511,9 +703,7 @@ class SpotifyController: MediaControllerProtocol {
                     self.pendingProvisionalClickSessionGeneration = nil
                     self.confirmedRepeatHold = nil
                     self.lastConfirmedRepeatHoldUntil = .distantPast
-                    self.verifiedSessionTrackURI = nil
-                    self.verifiedDeviceID = nil
-                    self.verifiedSessionGeneration = nil
+                    self.clearVerifiedSession()
                     self.repeatWriteWorkerTask = nil
                     let fallbackMode: RepeatMode = (self.lastObservedAppleScriptRepeating ?? false) ? .all : .off
                     self.lastConfirmedRepeatMode = fallbackMode
@@ -553,13 +743,12 @@ class SpotifyController: MediaControllerProtocol {
                     return .finish
 
                 case .insufficientScope, .premiumRequired, .forbidden, .noActiveDevice:
+                    Self.repeatLogger.warning("Repeat PUT falling back to AppleScript: result=\(String(describing: result), privacy: .public) target=\(step.target.spotifyRepeatState, privacy: .public)")
                     if result == .premiumRequired {
                         self.isWebAPIWriteFallbackActive = true
                     }
                     if result == .noActiveDevice {
-                        self.verifiedSessionTrackURI = nil
-                        self.verifiedDeviceID = nil
-                        self.verifiedSessionGeneration = nil
+                        self.clearVerifiedSession()
                     }
                     let finalDesired = self.desiredRepeatTarget ?? step.target
                     let command = self.prepareAppleScriptFallback(finalDesiredTarget: finalDesired)
@@ -649,10 +838,9 @@ class SpotifyController: MediaControllerProtocol {
                     self.verifiedSessionTrackURI = self.currentDisplayedTrackURI
                     self.verifiedDeviceID = deviceID
                     self.verifiedSessionGeneration = sessionGeneration
+                    self.verifiedDeviceNeedsActivation = false
                 } else {
-                    self.verifiedSessionTrackURI = nil
-                    self.verifiedDeviceID = nil
-                    self.verifiedSessionGeneration = nil
+                    self.clearVerifiedSession()
                 }
                 self.hasResolvedWebAPIRepeatForCurrentRun = true
                 self.lastRepeatSyncDate = Date()
@@ -732,9 +920,7 @@ class SpotifyController: MediaControllerProtocol {
                 self.desiredRepeatSessionGeneration = nil
                 self.pendingProvisionalClickCount = 0
                 self.pendingProvisionalClickSessionGeneration = nil
-                self.verifiedSessionTrackURI = nil
-                self.verifiedDeviceID = nil
-                self.verifiedSessionGeneration = nil
+                self.clearVerifiedSession()
                 self.confirmedRepeatHold = nil
                 self.lastConfirmedRepeatHoldUntil = .distantPast
                 self.repeatWriteWorkerTask = nil
@@ -802,14 +988,43 @@ class SpotifyController: MediaControllerProtocol {
             readResult = await check.controller.playbackState(expectedSessionGeneration: expectedSession)
         }
 
+        // When Spotify Desktop is paused/idle (`GET /me/player` returns 204) or
+        // reports a matching track with `device.id == nil`, query
+        // `GET /me/player/devices` to resolve this Mac's concrete Connect device ID
+        // before giving up to AppleScript fallback.
+        let shouldQueryDevices: Bool = await MainActor.run {
+            guard check.controller.currentSessionGeneration == expectedSession,
+                  self.currentDisplayedTrackURI == check.displayedTrackAtStart,
+                  self.desiredRepeatTarget != nil
+            else { return false }
+
+            switch readResult {
+            case .noActiveDevice:
+                return true
+            case .snapshot(let snapshot):
+                let hasConcreteDeviceID = !(snapshot.deviceID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                return self.currentDisplayedTrackURI != nil
+                    && !hasConcreteDeviceID
+                    && !snapshot.isDeviceRestricted
+                    && self.matchesDisplayedPlayback(snapshot)
+            case .insufficientScope, .forbidden, .unavailable:
+                return false
+            }
+        }
+
+        let devicesResult: SpotifyPlaybackDevicesResult?
+        if shouldQueryDevices {
+            devicesResult = await check.controller.availableDevices(expectedSessionGeneration: expectedSession)
+        } else {
+            devicesResult = nil
+        }
+
         return await MainActor.run {
             guard check.controller.currentSessionGeneration == expectedSession else {
                 // If a fresh click was queued under the replacement session,
                 // clear any stale verification and restart preflight for the
                 // new session rather than proceeding unverified.
-                self.verifiedSessionTrackURI = nil
-                self.verifiedDeviceID = nil
-                self.verifiedSessionGeneration = nil
+                self.clearVerifiedSession()
                 if let queuedSession = self.desiredRepeatSessionGeneration,
                    queuedSession == check.controller.currentSessionGeneration,
                    self.desiredRepeatTarget != nil {
@@ -833,9 +1048,7 @@ class SpotifyController: MediaControllerProtocol {
             // If the displayed desktop track changed while awaiting the GET,
             // discard this stale snapshot and re-run preflight for the new track.
             if self.currentDisplayedTrackURI != check.displayedTrackAtStart {
-                self.verifiedSessionTrackURI = nil
-                self.verifiedDeviceID = nil
-                self.verifiedSessionGeneration = nil
+                self.clearVerifiedSession()
                 if self.desiredRepeatTarget != nil {
                     return .retryPreflight
                 }
@@ -844,7 +1057,8 @@ class SpotifyController: MediaControllerProtocol {
             }
 
             let effectiveDesired = self.desiredRepeatTarget ?? desiredSnapshot
-            let stillHasPendingClick = self.desiredRepeatTarget != nil || readResult == .insufficientScope
+            let hasInsufficientScope = readResult == .insufficientScope || devicesResult == .insufficientScope
+            let stillHasPendingClick = self.desiredRepeatTarget != nil || hasInsufficientScope
 
             guard stillHasPendingClick else {
                 self.repeatWriteWorkerTask = nil
@@ -853,24 +1067,48 @@ class SpotifyController: MediaControllerProtocol {
 
             switch readResult {
             case .snapshot(let snapshot):
+                if devicesResult == .insufficientScope {
+                    self.clearVerifiedSession()
+                    Self.repeatLogger.warning("Preflight falling back to AppleScript: devices lookup returned insufficientScope")
+                    let command = self.prepareAppleScriptFallback(finalDesiredTarget: effectiveDesired)
+                    return .fallbackAppleScript(command)
+                }
+
                 // When a desktop track is displayed, require a concrete,
                 // unrestricted device_id matching that playback session so
                 // PUT /me/player/repeat cannot target an unrelated player.
-                let hasConcreteDeviceID = !(snapshot.deviceID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                let snapshotDeviceID = snapshot.deviceID?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedDevice: (id: String, needsActivation: Bool)?
+                if let snapshotDeviceID, !snapshotDeviceID.isEmpty {
+                    resolvedDevice = (snapshotDeviceID, false)
+                } else if case .devices(let devices) = devicesResult,
+                          let matched = self.resolveLocalDesktopDevice(
+                              from: devices,
+                              expectedDeviceName: snapshot.deviceName,
+                              allowSoleComputerFallback: true
+                          ) {
+                    resolvedDevice = (matched.id, !matched.isActive)
+                } else {
+                    resolvedDevice = nil
+                }
+
+                let trackMatched = self.matchesDisplayedPlayback(snapshot)
                 let requiresConcreteDevice = self.currentDisplayedTrackURI != nil
-                guard self.matchesDisplayedPlayback(snapshot),
+                guard trackMatched,
                       !snapshot.isDeviceRestricted,
-                      (!requiresConcreteDevice || hasConcreteDeviceID) else {
-                    self.verifiedSessionTrackURI = nil
-                    self.verifiedDeviceID = nil
-                    self.verifiedSessionGeneration = nil
+                      (!requiresConcreteDevice || resolvedDevice != nil) else {
+                    self.clearVerifiedSession()
+                    Self.repeatLogger.warning(
+                        "Preflight snapshot falling back to AppleScript: trackMatched=\(trackMatched) restricted=\(snapshot.isDeviceRestricted) hasConcreteDeviceID=\(resolvedDevice != nil)"
+                    )
                     let command = self.prepareAppleScriptFallback(finalDesiredTarget: effectiveDesired)
                     return .fallbackAppleScript(command)
                 }
 
                 self.verifiedSessionTrackURI = self.currentDisplayedTrackURI
-                self.verifiedDeviceID = snapshot.deviceID
+                self.verifiedDeviceID = resolvedDevice?.id
                 self.verifiedSessionGeneration = expectedSession
+                self.verifiedDeviceNeedsActivation = resolvedDevice?.needsActivation ?? false
                 self.hasResolvedWebAPIRepeatForCurrentRun = true
                 self.lastRepeatSyncDate = Date()
 
@@ -896,10 +1134,48 @@ class SpotifyController: MediaControllerProtocol {
                 }
                 return .proceed
 
-            case .noActiveDevice, .insufficientScope, .forbidden:
-                self.verifiedSessionTrackURI = nil
-                self.verifiedDeviceID = nil
-                self.verifiedSessionGeneration = nil
+            case .noActiveDevice:
+                if case .devices(let devices) = devicesResult,
+                   let matched = self.resolveLocalDesktopDevice(
+                       from: devices,
+                       expectedDeviceName: nil,
+                       allowSoleComputerFallback: false
+                   ) {
+                    Self.repeatLogger.info("GET /me/player returned 204; resolved local Mac device via /me/player/devices (isActive=\(matched.isActive))")
+                    self.verifiedSessionTrackURI = self.currentDisplayedTrackURI
+                    self.verifiedDeviceID = matched.id
+                    self.verifiedSessionGeneration = expectedSession
+                    self.verifiedDeviceNeedsActivation = !matched.isActive
+                    self.hasResolvedWebAPIRepeatForCurrentRun = true
+                    self.lastRepeatSyncDate = Date()
+
+                    if self.pendingProvisionalClickCount > 0 {
+                        let isReplacementSessionClick = self.pendingProvisionalClickSessionGeneration == expectedSession
+                        let localBase: RepeatMode = (self.lastObservedAppleScriptRepeating ?? false) ? .all : .off
+                        var resolvedTarget = isReplacementSessionClick ? localBase : self.lastConfirmedRepeatMode
+                        for _ in 0..<self.pendingProvisionalClickCount {
+                            resolvedTarget = resolvedTarget.nextMode
+                        }
+                        self.pendingProvisionalClickCount = 0
+                        self.pendingProvisionalClickSessionGeneration = nil
+                        self.desiredRepeatTarget = resolvedTarget
+                        if self.playbackState.repeatMode != resolvedTarget {
+                            var updated = self.playbackState
+                            updated.repeatMode = resolvedTarget
+                            self.playbackState = updated
+                        }
+                    }
+                    return .proceed
+                }
+
+                self.clearVerifiedSession()
+                Self.repeatLogger.warning("Preflight falling back to AppleScript: GET /me/player returned 204 and no matching local Mac device was found (devicesResult=\(String(describing: devicesResult), privacy: .public))")
+                let command = self.prepareAppleScriptFallback(finalDesiredTarget: effectiveDesired)
+                return .fallbackAppleScript(command)
+
+            case .insufficientScope, .forbidden:
+                self.clearVerifiedSession()
+                Self.repeatLogger.warning("Preflight falling back to AppleScript: readResult=\(String(describing: readResult), privacy: .public)")
                 let command = self.prepareAppleScriptFallback(finalDesiredTarget: effectiveDesired)
                 return .fallbackAppleScript(command)
 
@@ -970,10 +1246,134 @@ class SpotifyController: MediaControllerProtocol {
         guard let displayedURI = currentDisplayedTrackURI, !displayedURI.isEmpty else {
             return true
         }
-        guard let apiURI = snapshot.trackURI, !apiURI.isEmpty else {
+        if let apiURI = snapshot.trackURI, !apiURI.isEmpty,
+           apiURI.caseInsensitiveCompare(displayedURI) == .orderedSame {
+            return true
+        }
+        if let linkedURI = snapshot.linkedTrackURI, !linkedURI.isEmpty,
+           linkedURI.caseInsensitiveCompare(displayedURI) == .orderedSame {
+            return true
+        }
+        // Handle Spotify Track Relinking (where AppleScript reports the album or
+        // market-specific track URI while `GET /me/player` returns a different
+        // catalog URI) when the active Web API device is confirmed to be this
+        // Mac's Computer client playing the exact same track title.
+        let displayedTitle = playbackState.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !displayedTitle.isEmpty,
+           displayedTitle != "Unknown",
+           let snapshotTitle = snapshot.trackName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !snapshotTitle.isEmpty,
+           snapshotTitle.caseInsensitiveCompare(displayedTitle) == .orderedSame,
+           isLocalComputerDevice(type: snapshot.deviceType, name: snapshot.deviceName) {
+            return true
+        }
+        return false
+    }
+
+    private static func currentMacHostNames() -> [String] {
+        var names: [String] = []
+        if let computerName = SCDynamicStoreCopyComputerName(nil, nil) as String?,
+           !computerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            names.append(computerName)
+        }
+        if let localHostName = SCDynamicStoreCopyLocalHostName(nil) as String?,
+           !localHostName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            names.append(localHostName)
+        }
+        let processHost = ProcessInfo.processInfo.hostName
+        if !processHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            names.append(processHost)
+            if processHost.lowercased().hasSuffix(".local") {
+                names.append(String(processHost.dropLast(".local".count)))
+            }
+        }
+        return names
+    }
+
+    private static func normalizedDeviceName(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\u{2018}", with: "'")
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    private func isLocalComputerDevice(type: String?, name: String?) -> Bool {
+        guard type?.caseInsensitiveCompare("Computer") == .orderedSame,
+              let name,
+              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
             return false
         }
-        return apiURI.caseInsensitiveCompare(displayedURI) == .orderedSame
+        let normalizedCandidate = Self.normalizedDeviceName(name)
+        let localNames = Set(localHostNamesProvider().map(Self.normalizedDeviceName).filter { !$0.isEmpty })
+        return localNames.contains(normalizedCandidate)
+    }
+
+    private func resolveLocalDesktopDevice(
+        from devices: [SpotifyPlaybackDevice],
+        expectedDeviceName: String?,
+        allowSoleComputerFallback: Bool
+    ) -> (id: String, isActive: Bool)? {
+        let candidates = devices.compactMap { device -> (device: SpotifyPlaybackDevice, id: String)? in
+            guard !device.isRestricted,
+                  let rawID = device.id?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawID.isEmpty
+            else { return nil }
+            return (device, rawID)
+        }
+
+        // When GET /me/player did not match the displayed track (e.g. 204 idle),
+        // never target an inactive computer if another device is actively playing.
+        if !allowSoleComputerFallback {
+            let anotherDeviceIsActive = devices.contains { device in
+                device.isActive && !isLocalComputerDevice(type: device.type, name: device.name)
+            }
+            guard !anotherDeviceIsActive else { return nil }
+        }
+
+        // 1. Prefer an unrestricted Computer device matching this Mac's host name.
+        let localHostMatches = candidates.filter {
+            isLocalComputerDevice(type: $0.device.type, name: $0.device.name)
+        }
+        if let activeMatch = localHostMatches.first(where: { $0.device.isActive }) {
+            return (activeMatch.id, true)
+        }
+        if let firstMatch = localHostMatches.first {
+            return (firstMatch.id, firstMatch.device.isActive)
+        }
+
+        // 2. If GET /me/player already matched the displayed track and reported
+        // a device name (with nil id), match by that device name.
+        if let expectedDeviceName,
+           !expectedDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let normalizedExpected = Self.normalizedDeviceName(expectedDeviceName)
+            let nameMatches = candidates.filter { candidate in
+                guard let name = candidate.device.name else { return false }
+                return Self.normalizedDeviceName(name) == normalizedExpected
+            }
+            if let activeMatch = nameMatches.first(where: { $0.device.isActive }) {
+                return (activeMatch.id, true)
+            }
+            if let firstMatch = nameMatches.first {
+                return (firstMatch.id, firstMatch.device.isActive)
+            }
+        }
+
+        // 3. When the displayed track already matched the Web API snapshot, fall
+        // back to an unambiguous Computer device.
+        guard allowSoleComputerFallback else { return nil }
+        let computers = candidates.filter {
+            $0.device.type?.caseInsensitiveCompare("Computer") == .orderedSame
+        }
+        let activeComputers = computers.filter { $0.device.isActive }
+        if activeComputers.count == 1 {
+            return (activeComputers[0].id, true)
+        }
+        if computers.count == 1 {
+            return (computers[0].id, computers[0].device.isActive)
+        }
+        return nil
     }
 
     func isActive() -> Bool {
@@ -1005,9 +1405,9 @@ class SpotifyController: MediaControllerProtocol {
     }
 
     func updatePlaybackInfo() async {
-        let fetchContext: (snapshotGeneration: UInt64, repeatGeneration: UInt64) = await MainActor.run {
+        let fetchContext: (snapshotGeneration: UInt64, repeatGeneration: UInt64, shuffleGeneration: UInt64) = await MainActor.run {
             self.playbackInfoFetchGeneration &+= 1
-            return (self.playbackInfoFetchGeneration, self.repeatRequestGeneration)
+            return (self.playbackInfoFetchGeneration, self.repeatRequestGeneration, self.shuffleRequestGeneration)
         }
 
         guard let descriptor = try? await fetchPlaybackInfoAsync() else { return }
@@ -1087,9 +1487,7 @@ class SpotifyController: MediaControllerProtocol {
             if self.currentDisplayedTrackURI != displayedItemURI {
                 self.currentDisplayedTrackURI = displayedItemURI
                 if self.verifiedSessionTrackURI != displayedItemURI {
-                    self.verifiedSessionTrackURI = nil
-                    self.verifiedDeviceID = nil
-                    self.verifiedSessionGeneration = nil
+                    self.clearVerifiedSession()
                     self.bufferedSyncResultForWrite = nil
                 }
             }
@@ -1100,6 +1498,29 @@ class SpotifyController: MediaControllerProtocol {
             }
             merged.liveArtworkURL = isSameCanvasTrack ? self.playbackState.liveArtworkURL : nil
 
+            let now = Date()
+            if fetchContext.shuffleGeneration != self.shuffleRequestGeneration {
+                merged.isShuffled = self.playbackState.isShuffled
+            } else if let activeShuffleTarget = self.desiredShuffleTarget ?? self.inFlightShuffleTarget {
+                merged.isShuffled = activeShuffleTarget
+            } else if let shuffleHold = self.confirmedShuffleHold {
+                if now < shuffleHold.holdUntil {
+                    if isShuffled == shuffleHold.target {
+                        self.confirmedShuffleHold = nil
+                        self.shuffleHoldReconcileTask?.cancel()
+                        self.shuffleHoldReconcileTask = nil
+                        merged.isShuffled = isShuffled
+                    } else {
+                        merged.isShuffled = shuffleHold.target
+                    }
+                } else {
+                    self.confirmedShuffleHold = nil
+                    self.shuffleHoldReconcileTask?.cancel()
+                    self.shuffleHoldReconcileTask = nil
+                    merged.isShuffled = isShuffled
+                }
+            }
+
             let repeatSamplePredatesToggle = fetchContext.repeatGeneration != self.repeatRequestGeneration
             if repeatSamplePredatesToggle {
                 merged.repeatMode = self.playbackState.repeatMode
@@ -1107,7 +1528,6 @@ class SpotifyController: MediaControllerProtocol {
                 return (merged, false, false)
             }
 
-            let now = Date()
             let canUsePlaybackAPI = self.repeatControllerProvider().canUsePlaybackAPI
             let previousAppleScriptRepeating = self.lastObservedAppleScriptRepeating
             self.lastObservedAppleScriptRepeating = isRepeating
@@ -1221,6 +1641,7 @@ class SpotifyController: MediaControllerProtocol {
                         updatedState.artwork = data
                         updatedState.artist = self.playbackState.artist
                         updatedState.liveArtworkURL = self.playbackState.liveArtworkURL
+                        updatedState.isShuffled = self.playbackState.isShuffled
                         updatedState.repeatMode = self.playbackState.repeatMode
                         self.playbackState = updatedState
                         self.lastArtworkURL = artworkURL
@@ -1422,19 +1843,16 @@ class SpotifyController: MediaControllerProtocol {
 
                 if case .snapshot(let snapshot) = result {
                     guard self.matchesDisplayedPlayback(snapshot) else {
-                        self.verifiedSessionTrackURI = nil
-                        self.verifiedDeviceID = nil
-                        self.verifiedSessionGeneration = nil
+                        self.clearVerifiedSession()
                         return
                     }
                     if snapshot.isDeviceRestricted || (snapshot.deviceID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
-                        self.verifiedSessionTrackURI = nil
-                        self.verifiedDeviceID = nil
-                        self.verifiedSessionGeneration = nil
+                        self.clearVerifiedSession()
                     } else {
                         self.verifiedSessionTrackURI = self.currentDisplayedTrackURI
                         self.verifiedDeviceID = snapshot.deviceID
                         self.verifiedSessionGeneration = startContext.sessionGenerationAtStart
+                        self.verifiedDeviceNeedsActivation = false
                     }
                     self.hasResolvedWebAPIRepeatForCurrentRun = true
 

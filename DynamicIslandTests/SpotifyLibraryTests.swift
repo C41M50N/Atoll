@@ -507,7 +507,91 @@ final class SpotifyLibraryTests: XCTestCase {
         XCTAssertEqual(insufficientScope, .insufficientScope)
         XCTAssertEqual(genericForbidden, .forbidden)
         XCTAssertEqual(http.requests.first?.httpMethod, "GET")
-        XCTAssertEqual(http.requests.first?.url?.absoluteString, "https://api.spotify.com/v1/me/player")
+        XCTAssertEqual(
+            http.requests.first?.url?.absoluteString,
+            "https://api.spotify.com/v1/me/player?additional_types=track,episode"
+        )
+    }
+
+    func testAvailableDevicesTransferPlaybackAndRelinkedSnapshotDecodeCorrectly() async {
+        let provider = StubTokenProvider()
+        let http = FakeHTTPClient()
+        let relinkedPlayerJSON = """
+        {
+          "repeat_state": "track",
+          "device": {
+            "id": null,
+            "name": "Charles’s MacBook Pro",
+            "type": "Computer",
+            "is_active": true,
+            "is_restricted": false
+          },
+          "item": {
+            "uri": "spotify:track:relinked99999999999999",
+            "name": "Battery Death / Took It Too Far",
+            "linked_from": {
+              "uri": "spotify:track:5v36DvNLSChRSpnGGUbg8l"
+            }
+          }
+        }
+        """
+        let devicesJSON = """
+        {
+          "devices": [
+            {
+              "id": "mac-desktop-42",
+              "name": "Charles’s MacBook Pro",
+              "type": "Computer",
+              "is_active": false,
+              "is_restricted": false
+            }
+          ]
+        }
+        """
+        http.responses = [
+            (Data(relinkedPlayerJSON.utf8), response(200)),
+            (Data(devicesJSON.utf8), response(200)),
+            (Data(), response(204))
+        ]
+        let api = SpotifyLibraryAPI(tokenProvider: provider, httpClient: http)
+
+        let snapshotResult = await api.playbackState()
+        let devicesResult = await api.availableDevices()
+        let transferResult = await api.transferPlayback(to: "mac-desktop-42", play: false)
+
+        XCTAssertEqual(
+            snapshotResult,
+            .snapshot(SpotifyPlaybackSnapshot(
+                repeatMode: .one,
+                trackURI: "spotify:track:relinked99999999999999",
+                linkedTrackURI: "spotify:track:5v36DvNLSChRSpnGGUbg8l",
+                trackName: "Battery Death / Took It Too Far",
+                deviceID: nil,
+                deviceName: "Charles’s MacBook Pro",
+                deviceType: "Computer",
+                isDeviceRestricted: false
+            ))
+        )
+        XCTAssertEqual(
+            devicesResult,
+            .devices([
+                SpotifyPlaybackDevice(
+                    id: "mac-desktop-42",
+                    name: "Charles’s MacBook Pro",
+                    type: "Computer",
+                    isActive: false,
+                    isRestricted: false
+                )
+            ])
+        )
+        XCTAssertEqual(transferResult, .succeeded)
+        XCTAssertEqual(http.requests[1].httpMethod, "GET")
+        XCTAssertEqual(http.requests[1].url?.absoluteString, "https://api.spotify.com/v1/me/player/devices")
+        XCTAssertEqual(http.requests[2].httpMethod, "PUT")
+        XCTAssertEqual(http.requests[2].url?.absoluteString, "https://api.spotify.com/v1/me/player")
+        let transferPayload = try? JSONSerialization.jsonObject(with: http.requests[2].httpBody ?? Data()) as? [String: Any]
+        XCTAssertEqual(transferPayload?["device_ids"] as? [String], ["mac-desktop-42"])
+        XCTAssertEqual(transferPayload?["play"] as? Bool, false)
     }
 
     func testSetRepeatModeSendsExactStateAndDeviceIDAndClassifiesErrors() async {
@@ -631,9 +715,13 @@ final class SpotifyLibraryTests: XCTestCase {
                 deviceID: FakeSpotifyRepeatController.defaultDeviceID
             )
         )
+        var devicesResult: SpotifyPlaybackDevicesResult = .unavailable
+        var transferResult: SpotifyPlaybackWriteResult = .unavailable
         var writeResults: [SpotifyPlaybackWriteResult] = []
         var defaultWriteResult: SpotifyPlaybackWriteResult = .succeeded
         var readCount = 0
+        var devicesCount = 0
+        var transferCalls: [(deviceID: String, play: Bool)] = []
         var writtenCalls: [(mode: RepeatMode, deviceID: String?)] = []
         var writtenSessionGenerations: [UInt64?] = []
         var writtenModes: [RepeatMode] { writtenCalls.map(\.mode) }
@@ -653,6 +741,26 @@ final class SpotifyLibraryTests: XCTestCase {
                 return await readHandler()
             }
             return readResult
+        }
+
+        func availableDevices(expectedSessionGeneration: UInt64?) async -> SpotifyPlaybackDevicesResult {
+            if let expectedSessionGeneration, expectedSessionGeneration != currentSessionGeneration {
+                return .unavailable
+            }
+            devicesCount += 1
+            return devicesResult
+        }
+
+        func transferPlayback(
+            to deviceID: String,
+            play: Bool,
+            expectedSessionGeneration: UInt64?
+        ) async -> SpotifyPlaybackWriteResult {
+            if let expectedSessionGeneration, expectedSessionGeneration != currentSessionGeneration {
+                return .unavailable
+            }
+            transferCalls.append((deviceID, play))
+            return transferResult
         }
 
         func setRepeatMode(
@@ -677,6 +785,7 @@ final class SpotifyLibraryTests: XCTestCase {
 
     private func makeAppleScriptDescriptor(
         isRepeating: Bool,
+        isShuffled: Bool = false,
         trackURI: String = "spotify:track:1111111111111111111111"
     ) -> NSAppleEventDescriptor {
         let trackID = trackURI.replacingOccurrences(of: "spotify:track:", with: "")
@@ -687,7 +796,7 @@ final class SpotifyLibraryTests: XCTestCase {
         list.insert(NSAppleEventDescriptor(string: "Album Name"), at: 4)
         list.insert(NSAppleEventDescriptor(double: 12.0), at: 5)
         list.insert(NSAppleEventDescriptor(double: 180_000.0), at: 6)
-        list.insert(NSAppleEventDescriptor(boolean: false), at: 7)
+        list.insert(NSAppleEventDescriptor(boolean: isShuffled), at: 7)
         list.insert(NSAppleEventDescriptor(boolean: isRepeating), at: 8)
         list.insert(NSAppleEventDescriptor(string: ""), at: 9)
         list.insert(NSAppleEventDescriptor(string: trackURI), at: 10)
@@ -2156,5 +2265,211 @@ final class SpotifyLibraryTests: XCTestCase {
         XCTAssertEqual(repeatController.writtenCalls.count, 2)
         XCTAssertEqual(repeatController.writtenCalls[1].deviceID, "device-B")
         XCTAssertEqual(repeatController.writtenCalls[1].mode, .one, "Two clicks for B from B's .off snapshot must write .one")
+    }
+
+    func testPausedDesktop204ResolvesLocalMacDeviceWakesSilentlyAndCyclesRepeatOne() async {
+        let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
+        repeatController.readResult = .noActiveDevice
+        repeatController.devicesResult = .devices([
+            SpotifyPlaybackDevice(
+                id: "mac-local-id",
+                name: "Charles's MacBook Pro",
+                type: "Computer",
+                isActive: false,
+                isRestricted: false
+            )
+        ])
+        // First PUT returns 404 on the dormant device; silent transfer wakes it,
+        // retry succeeds, then .one and .off succeed directly on the verified device.
+        repeatController.transferResult = .succeeded
+        repeatController.writeResults = [.noActiveDevice, .succeeded, .succeeded, .succeeded]
+        var appleScriptCommands: [String] = []
+
+        let controller = SpotifyController(
+            commandUpdateDelay: .zero,
+            repeatCommandDebounceDelay: .zero,
+            startsObservers: false,
+            commandExecutor: { appleScriptCommands.append($0) },
+            playbackInfoFetcher: { [self] in
+                self.makeAppleScriptDescriptor(isRepeating: false)
+            },
+            repeatController: repeatController,
+            localHostNamesProvider: { ["Charles’s MacBook Pro", "Charless-MacBook-Pro"] }
+        )
+
+        var observedModes: [RepeatMode] = []
+        let cancellable = controller.playbackStatePublisher.sink { observedModes.append($0.repeatMode) }
+        defer { cancellable.cancel() }
+
+        await controller.updatePlaybackInfo()
+        await controller.toggleRepeat() // .off -> .all
+        XCTAssertEqual(observedModes.last, .all)
+
+        await controller.toggleRepeat() // .all -> .one
+        XCTAssertEqual(observedModes.last, .one)
+
+        await controller.toggleRepeat() // .one -> .off
+        XCTAssertEqual(observedModes.last, .off)
+
+        XCTAssertEqual(repeatController.devicesCount, 1)
+        XCTAssertEqual(repeatController.transferCalls.count, 1)
+        XCTAssertEqual(repeatController.transferCalls.first?.deviceID, "mac-local-id")
+        XCTAssertEqual(repeatController.transferCalls.first?.play, false)
+        XCTAssertEqual(repeatController.writtenModes, [.all, .all, .one, .off])
+        XCTAssertTrue(repeatController.writtenCalls.allSatisfy { $0.deviceID == "mac-local-id" })
+        XCTAssertTrue(appleScriptCommands.isEmpty, "Paused local Mac device should not fall back to AppleScript")
+    }
+
+    func testDeviceLessSnapshotAndRelinkedTrackResolveViaWebAPI() async {
+        let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
+        repeatController.readResult = .snapshot(
+            SpotifyPlaybackSnapshot(
+                repeatMode: .off,
+                trackURI: "spotify:track:relinked99999999999999",
+                linkedTrackURI: FakeSpotifyRepeatController.defaultTrackURI,
+                trackName: "Song",
+                deviceID: nil,
+                deviceName: "Charles’s MacBook Pro",
+                deviceType: "Computer",
+                isDeviceRestricted: false
+            )
+        )
+        repeatController.devicesResult = .devices([
+            SpotifyPlaybackDevice(
+                id: "mac-resolved-9",
+                name: "Charles's MacBook Pro",
+                type: "Computer",
+                isActive: true,
+                isRestricted: false
+            )
+        ])
+        var appleScriptCommands: [String] = []
+
+        let controller = SpotifyController(
+            commandUpdateDelay: .zero,
+            repeatCommandDebounceDelay: .zero,
+            startsObservers: false,
+            commandExecutor: { appleScriptCommands.append($0) },
+            playbackInfoFetcher: { [self] in
+                self.makeAppleScriptDescriptor(isRepeating: false)
+            },
+            repeatController: repeatController,
+            localHostNamesProvider: { ["Charles’s MacBook Pro"] }
+        )
+
+        await controller.updatePlaybackInfo()
+        await controller.toggleRepeat()
+
+        XCTAssertEqual(repeatController.devicesCount, 1)
+        XCTAssertEqual(repeatController.writtenCalls.count, 1)
+        XCTAssertEqual(repeatController.writtenCalls.first?.deviceID, "mac-resolved-9")
+        XCTAssertEqual(repeatController.writtenCalls.first?.mode, .all)
+        XCTAssertTrue(appleScriptCommands.isEmpty)
+    }
+
+    func testIdle204WithOtherActiveDeviceOrForeignComputerFallsBackWithoutTransfer() async {
+        let cases: [(label: String, devices: [SpotifyPlaybackDevice])] = [
+            (
+                "other active phone",
+                [
+                    SpotifyPlaybackDevice(id: "phone-1", name: "iPhone", type: "Smartphone", isActive: true, isRestricted: false),
+                    SpotifyPlaybackDevice(id: "mac-1", name: "Charles’s MacBook Pro", type: "Computer", isActive: false, isRestricted: false)
+                ]
+            ),
+            (
+                "foreign computer name",
+                [
+                    SpotifyPlaybackDevice(id: "other-mac", name: "Work MacBook", type: "Computer", isActive: false, isRestricted: false)
+                ]
+            )
+        ]
+
+        for testCase in cases {
+            let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
+            repeatController.readResult = .noActiveDevice
+            repeatController.devicesResult = .devices(testCase.devices)
+            repeatController.transferResult = .succeeded
+            var appleScriptCommands: [String] = []
+
+            let controller = SpotifyController(
+                commandUpdateDelay: .zero,
+                repeatCommandDebounceDelay: .zero,
+                startsObservers: false,
+                commandExecutor: { appleScriptCommands.append($0) },
+                playbackInfoFetcher: { [self] in
+                    self.makeAppleScriptDescriptor(isRepeating: false)
+                },
+                repeatController: repeatController,
+                localHostNamesProvider: { ["Charles’s MacBook Pro"] }
+            )
+
+            await controller.updatePlaybackInfo()
+            await controller.toggleRepeat()
+
+            XCTAssertTrue(repeatController.transferCalls.isEmpty, "Must not transfer for \(testCase.label)")
+            XCTAssertTrue(repeatController.writtenCalls.isEmpty, "Must not write Web API for \(testCase.label)")
+            XCTAssertEqual(appleScriptCommands, ["set repeating to true"], "Should fall back cleanly for \(testCase.label)")
+        }
+    }
+
+    func testToggleShuffleOptimisticallyCoalescesHoldsAndReconciles() async {
+        let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: false)
+        var commands: [String] = []
+        var spotifyShuffled = false
+        var allowSpotifyShuffleChange = true
+
+        let controller = SpotifyController(
+            commandUpdateDelay: .zero,
+            repeatCommandDebounceDelay: .zero,
+            shuffleCommandDebounceDelay: .milliseconds(30),
+            optimisticShuffleHoldDuration: 0.08,
+            startsObservers: false,
+            commandExecutor: { command in
+                commands.append(command)
+                if allowSpotifyShuffleChange {
+                    if command == "set shuffling to true" {
+                        spotifyShuffled = true
+                    } else if command == "set shuffling to false" {
+                        spotifyShuffled = false
+                    }
+                }
+            },
+            playbackInfoFetcher: { [self] in
+                self.makeAppleScriptDescriptor(isRepeating: false, isShuffled: spotifyShuffled)
+            },
+            repeatController: repeatController
+        )
+
+        var observedShuffles: [Bool] = []
+        let cancellable = controller.playbackStatePublisher.sink { observedShuffles.append($0.isShuffled) }
+        defer { cancellable.cancel() }
+
+        await controller.updatePlaybackInfo()
+        XCTAssertEqual(observedShuffles.last, false)
+
+        // Rapid triple click during debounce: off -> on -> off -> on coalesces to one exact write.
+        let click1 = Task { await controller.toggleShuffle() }
+        try? await Task.sleep(for: .milliseconds(5))
+        XCTAssertEqual(observedShuffles.last, true, "First shuffle click must update optimistically")
+        let click2 = Task { await controller.toggleShuffle() }
+        try? await Task.sleep(for: .milliseconds(5))
+        XCTAssertEqual(observedShuffles.last, false, "Second shuffle click must update optimistically")
+        let click3 = Task { await controller.toggleShuffle() }
+        await click1.value
+        await click2.value
+        await click3.value
+
+        XCTAssertEqual(commands, ["set shuffling to true"])
+        XCTAssertEqual(observedShuffles.last, true)
+
+        // If Spotify refuses a shuffle change, the optimistic state holds briefly
+        // and then smoothly reconciles back to Spotify's real state once the hold expires.
+        allowSpotifyShuffleChange = false
+        await controller.toggleShuffle()
+        XCTAssertEqual(commands, ["set shuffling to true", "set shuffling to false"])
+        XCTAssertEqual(observedShuffles.last, false, "Optimistic target should hold during settling window")
+
+        try? await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(observedShuffles.last, true, "Unconfirmed shuffle target should reconcile after hold expires")
     }
 }
