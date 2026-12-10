@@ -35,6 +35,18 @@ enum RepeatMode: Int, Codable {
         case .one: return .off
         }
     }
+
+    var accessibilityLabel: String {
+        String(localized: "Repeat")
+    }
+
+    var accessibilityValue: String {
+        switch self {
+        case .off: return String(localized: "Off")
+        case .all: return String(localized: "All")
+        case .one: return String(localized: "One")
+        }
+    }
 }
 
 struct PlaybackState {

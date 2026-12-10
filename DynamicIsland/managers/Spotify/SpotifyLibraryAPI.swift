@@ -23,21 +23,47 @@ import Foundation
 /// Library calls use the /me/library endpoints introduced February 2026; the
 /// legacy /me/tracks save/contains endpoints silently return 403 for new apps.
 /// Playback repeat calls use GET /me/player and PUT /me/player/repeat.
+/// Snapshot decoded from `GET /me/player`, carrying the exact repeat mode plus
+/// session identity fields used to verify the Web API player matches desktop
+/// Spotify and to target `PUT /me/player/repeat` with `device_id`.
+struct SpotifyPlaybackSnapshot: Equatable, Sendable {
+    let repeatMode: RepeatMode
+    let trackURI: String?
+    let deviceID: String?
+    let isDeviceRestricted: Bool
+
+    init(
+        repeatMode: RepeatMode,
+        trackURI: String? = nil,
+        deviceID: String? = nil,
+        isDeviceRestricted: Bool = false
+    ) {
+        self.repeatMode = repeatMode
+        self.trackURI = trackURI
+        self.deviceID = deviceID
+        self.isDeviceRestricted = isDeviceRestricted
+    }
+}
+
 enum SpotifyPlaybackReadResult: Equatable, Sendable {
-    case repeatMode(RepeatMode)
+    case snapshot(SpotifyPlaybackSnapshot)
     /// Spotify returned 204 No Content (no active Connect playback session).
     case noActiveDevice
-    /// Spotify returned 403: the stored token lacks `user-read-playback-state`.
+    /// Spotify explicitly rejected the call for missing playback scope.
     case insufficientScope
+    /// Spotify returned 403 for a reason other than missing scope.
+    case forbidden
     case unavailable
 }
 
 enum SpotifyPlaybackWriteResult: Equatable, Sendable {
     case succeeded
-    /// Spotify returned 403 because the token lacks `user-modify-playback-state`.
+    /// Spotify explicitly rejected the call for missing `user-modify-playback-state`.
     case insufficientScope
-    /// Spotify returned 403 (e.g. `PREMIUM_REQUIRED` on a Free account).
+    /// Spotify explicitly returned `PREMIUM_REQUIRED`.
     case premiumRequired
+    /// Spotify returned 403 for a non-scope, non-Premium reason (e.g. restricted device).
+    case forbidden
     /// Spotify returned 404 (`NO_ACTIVE_DEVICE`).
     case noActiveDevice
     case unavailable
@@ -75,10 +101,25 @@ final class SpotifyLibraryAPI {
 
     private let tokenProvider: SpotifyTokenProviding
     private let httpClient: SpotifyHTTPClient
+    private let nowProvider: () -> Date
 
-    init(tokenProvider: SpotifyTokenProviding, httpClient: SpotifyHTTPClient) {
+    /// Shared server-requested backoff deadline after a `429 Retry-After`
+    /// exceeds the inline retry ceiling (or repeats), so subsequent requests do
+    /// not hammer Spotify while still in the backoff window.
+    private var rateLimitBackoffUntil: Date = .distantPast
+
+    init(
+        tokenProvider: SpotifyTokenProviding,
+        httpClient: SpotifyHTTPClient,
+        nowProvider: @escaping () -> Date = Date.init
+    ) {
         self.tokenProvider = tokenProvider
         self.httpClient = httpClient
+        self.nowProvider = nowProvider
+    }
+
+    func resetRateLimitBackoff() {
+        rateLimitBackoffUntil = .distantPast
     }
 
     /// nil = unknown (not connected / request failed)
@@ -99,7 +140,7 @@ final class SpotifyLibraryAPI {
 
     // MARK: - Playback Repeat
 
-    func playbackRepeatMode() async -> SpotifyPlaybackReadResult {
+    func playbackState() async -> SpotifyPlaybackReadResult {
         guard let result = await requestResponse(method: "GET", path: "/me/player") else {
             return .unavailable
         }
@@ -108,24 +149,43 @@ final class SpotifyLibraryAPI {
         case 204:
             return .noActiveDevice
         case 403:
-            return .insufficientScope
+            return Self.classifyForbiddenReadError(from: result.data)
         case 200..<300:
             guard let player = try? JSONDecoder().decode(PlayerStateResponse.self, from: result.data),
                   let mode = RepeatMode(spotifyRepeatState: player.repeatState)
             else {
                 return .unavailable
             }
-            return .repeatMode(mode)
+            let itemURI: String?
+            if let uri = player.item?.uri?.trimmingCharacters(in: .whitespacesAndNewlines), !uri.isEmpty {
+                itemURI = uri
+            } else if let id = player.item?.id?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+                itemURI = "spotify:track:\(id)"
+            } else {
+                itemURI = nil
+            }
+            let deviceID = player.device?.id?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let snapshot = SpotifyPlaybackSnapshot(
+                repeatMode: mode,
+                trackURI: itemURI,
+                deviceID: (deviceID?.isEmpty == false) ? deviceID : nil,
+                isDeviceRestricted: player.device?.isRestricted ?? false
+            )
+            return .snapshot(snapshot)
         default:
             return .unavailable
         }
     }
 
-    func setRepeatMode(_ mode: RepeatMode) async -> SpotifyPlaybackWriteResult {
-        guard let result = await requestResponse(
-            method: "PUT",
-            path: "/me/player/repeat?state=\(mode.spotifyRepeatState)"
-        ) else {
+    func setRepeatMode(_ mode: RepeatMode, deviceID: String? = nil) async -> SpotifyPlaybackWriteResult {
+        var path = "/me/player/repeat?state=\(mode.spotifyRepeatState)"
+        if let trimmedDeviceID = deviceID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedDeviceID.isEmpty,
+           let encodedDeviceID = trimmedDeviceID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            path += "&device_id=\(encodedDeviceID)"
+        }
+
+        guard let result = await requestResponse(method: "PUT", path: path) else {
             return .unavailable
         }
 
@@ -142,10 +202,29 @@ final class SpotifyLibraryAPI {
     }
 
     private struct PlayerStateResponse: Decodable {
+        struct Device: Decodable {
+            let id: String?
+            let isRestricted: Bool?
+
+            enum CodingKeys: String, CodingKey {
+                case id
+                case isRestricted = "is_restricted"
+            }
+        }
+
+        struct Item: Decodable {
+            let uri: String?
+            let id: String?
+        }
+
         let repeatState: String
+        let device: Device?
+        let item: Item?
 
         enum CodingKeys: String, CodingKey {
             case repeatState = "repeat_state"
+            case device
+            case item
         }
     }
 
@@ -157,21 +236,37 @@ final class SpotifyLibraryAPI {
         let error: Payload
     }
 
-    private static func classifyForbiddenWriteError(from data: Data) -> SpotifyPlaybackWriteResult {
-        if let decoded = try? JSONDecoder().decode(APIErrorEnvelope.self, from: data) {
-            if decoded.error.reason?.uppercased() == "PREMIUM_REQUIRED"
-                || decoded.error.message?.localizedCaseInsensitiveContains("premium") == true {
-                return .premiumRequired
-            }
-            if decoded.error.message?.localizedCaseInsensitiveContains("scope") == true {
-                return .insufficientScope
-            }
+    private static func isInsufficientScopeError(from data: Data, envelope: APIErrorEnvelope?) -> Bool {
+        if let message = envelope?.error.message,
+           message.localizedCaseInsensitiveContains("insufficient client scope")
+            || message.localizedCaseInsensitiveContains("missing required scope") {
+            return true
         }
         if let body = String(data: data, encoding: .utf8),
-           body.localizedCaseInsensitiveContains("scope") {
+           body.localizedCaseInsensitiveContains("insufficient client scope") {
+            return true
+        }
+        return false
+    }
+
+    private static func classifyForbiddenReadError(from data: Data) -> SpotifyPlaybackReadResult {
+        let envelope = try? JSONDecoder().decode(APIErrorEnvelope.self, from: data)
+        if isInsufficientScopeError(from: data, envelope: envelope) {
             return .insufficientScope
         }
-        return .premiumRequired
+        return .forbidden
+    }
+
+    private static func classifyForbiddenWriteError(from data: Data) -> SpotifyPlaybackWriteResult {
+        let envelope = try? JSONDecoder().decode(APIErrorEnvelope.self, from: data)
+        if envelope?.error.reason?.uppercased() == "PREMIUM_REQUIRED"
+            || envelope?.error.message?.localizedCaseInsensitiveContains("premium required") == true {
+            return .premiumRequired
+        }
+        if isInsufficientScopeError(from: data, envelope: envelope) {
+            return .insufficientScope
+        }
+        return .forbidden
     }
 
     private func request(
@@ -192,6 +287,8 @@ final class SpotifyLibraryAPI {
         allowUnauthorizedRetry: Bool = true,
         allowRateLimitRetry: Bool = true
     ) async -> (data: Data, response: HTTPURLResponse)? {
+        guard nowProvider() >= rateLimitBackoffUntil else { return nil }
+
         guard let accessToken = await tokenProvider.validAccessToken(forceRefresh: false),
               let url = URL(string: "\(Self.baseURL)\(path)")
         else { return nil }
@@ -214,20 +311,28 @@ final class SpotifyLibraryAPI {
                 )
             }
 
-            if httpResponse.statusCode == 429, allowRateLimitRetry {
-                guard let delay = Self.retryDelay(from: httpResponse) else { return nil }
-                do {
-                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                } catch {
-                    // Cancelled: the user already skipped past this track.
-                    return nil
+            if httpResponse.statusCode == 429 {
+                let rawDelay = Self.rawRetryDelay(from: httpResponse)
+                if allowRateLimitRetry, rawDelay <= Self.maxRetryAfter {
+                    do {
+                        try await Task.sleep(nanoseconds: UInt64(rawDelay * 1_000_000_000))
+                    } catch {
+                        // Cancelled: the user already skipped past this track.
+                        return nil
+                    }
+                    return await self.requestResponse(
+                        method: method,
+                        path: path,
+                        allowUnauthorizedRetry: allowUnauthorizedRetry,
+                        allowRateLimitRetry: false
+                    )
                 }
-                return await self.requestResponse(
-                    method: method,
-                    path: path,
-                    allowUnauthorizedRetry: allowUnauthorizedRetry,
-                    allowRateLimitRetry: false
-                )
+
+                let deadline = nowProvider().addingTimeInterval(rawDelay)
+                if deadline > rateLimitBackoffUntil {
+                    rateLimitBackoffUntil = deadline
+                }
+                return nil
             }
 
             return (data, httpResponse)
@@ -236,12 +341,11 @@ final class SpotifyLibraryAPI {
         }
     }
 
-    /// nil = do not retry. Spotify sends Retry-After as integer seconds; the
-    /// RFC 9110 HTTP-date form falls back to the default rather than failing.
-    private static func retryDelay(from response: HTTPURLResponse) -> TimeInterval? {
+    /// Spotify sends Retry-After as integer seconds; the RFC 9110 HTTP-date
+    /// form falls back to the default rather than failing.
+    private static func rawRetryDelay(from response: HTTPURLResponse) -> TimeInterval {
         let header = response.value(forHTTPHeaderField: "Retry-After")
         let delay = header.flatMap(Int.init).map(TimeInterval.init) ?? defaultRetryAfter
-        guard delay <= maxRetryAfter else { return nil }
         return max(0, delay)
     }
 }

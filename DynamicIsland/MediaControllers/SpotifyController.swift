@@ -53,20 +53,28 @@ class SpotifyController: MediaControllerProtocol {
     private let playbackInfoFetcher: () async throws -> NSAppleEventDescriptor?
     private let repeatControllerProvider: @MainActor () -> any SpotifyRepeatControlling
 
-    private struct PendingRepeatTransition {
+    private struct ConfirmedRepeatHold {
         let target: RepeatMode
-        let rollbackMode: RepeatMode
-        let generation: Int
         var holdUntil: Date
-        var confirmedByAPI: Bool
     }
 
-    private var repeatRequestGeneration: Int = 0
-    private var repeatCommandTask: Task<Void, Never>?
-    private var repeatSyncTask: Task<Void, Never>?
+    private var playbackInfoFetchGeneration: UInt64 = 0
+    private var lastAppliedPlaybackInfoGeneration: UInt64 = 0
+    private var repeatRequestGeneration: UInt64 = 0
+    private var lastConfirmedRepeatMode: RepeatMode = .off
+    private var desiredRepeatTarget: RepeatMode?
+    private var inFlightRepeatTarget: RepeatMode?
+    private var pendingProvisionalClickCount: Int = 0
+    private var repeatWriteWorkerTask: Task<Void, Never>?
+    private var repeatSyncTask: Task<SpotifyPlaybackReadResult?, Never>?
+    private var isRepeatSyncInFlight: Bool = false
     private var lastRepeatSyncDate: Date = .distantPast
     private var lastObservedAppleScriptRepeating: Bool?
-    private var pendingRepeatTransition: PendingRepeatTransition?
+    private var currentDisplayedTrackURI: String?
+    private var verifiedSessionTrackURI: String?
+    private var verifiedDeviceID: String?
+    private var hasResolvedWebAPIRepeatForCurrentRun: Bool = true
+    private var confirmedRepeatHold: ConfirmedRepeatHold?
     private var isWebAPIWriteFallbackActive: Bool = false
 
     private var lastArtworkURL: String?
@@ -154,24 +162,45 @@ class SpotifyController: MediaControllerProtocol {
             )
             .dropFirst()
             .removeDuplicates { $0 == $1 }
+            // `@Published` emits in `willSet`; hopping to the next main-queue
+            // turn ensures `canUsePlaybackAPI` reflects the committed values
+            // before scheduling the initial repeat sync.
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] isAuthenticated, needsReconnect in
-                guard let self else { return }
-                self.isWebAPIWriteFallbackActive = false
-                self.lastRepeatSyncDate = .distantPast
-                if isAuthenticated && !needsReconnect {
-                    if self.lastObservedAppleScriptRepeating == true {
-                        self.scheduleRepeatModeSyncIfNeeded(force: true)
-                    }
-                } else {
-                    self.repeatSyncTask?.cancel()
-                    self.repeatSyncTask = nil
-                    self.pendingRepeatTransition = nil
-                    if self.playbackState.repeatMode == .one {
-                        var updated = self.playbackState
-                        updated.repeatMode = (self.lastObservedAppleScriptRepeating ?? false) ? .all : .off
-                        self.playbackState = updated
-                    }
-                }
+                self?.handleWebAPIAuthStateChange(
+                    isAuthenticated: isAuthenticated,
+                    needsReconnect: needsReconnect
+                )
+            }
+        }
+    }
+
+    @MainActor
+    func handleWebAPIAuthStateChange(isAuthenticated: Bool, needsReconnect: Bool) {
+        isWebAPIWriteFallbackActive = false
+        verifiedSessionTrackURI = nil
+        verifiedDeviceID = nil
+        lastRepeatSyncDate = .distantPast
+
+        if isAuthenticated && !needsReconnect {
+            if lastObservedAppleScriptRepeating == true {
+                hasResolvedWebAPIRepeatForCurrentRun = false
+                scheduleRepeatModeSyncIfNeeded(force: true)
+            }
+        } else {
+            repeatSyncTask?.cancel()
+            repeatSyncTask = nil
+            isRepeatSyncInFlight = false
+            desiredRepeatTarget = nil
+            pendingProvisionalClickCount = 0
+            confirmedRepeatHold = nil
+            hasResolvedWebAPIRepeatForCurrentRun = true
+            if playbackState.repeatMode == .one {
+                let fallbackMode: RepeatMode = (lastObservedAppleScriptRepeating ?? false) ? .all : .off
+                lastConfirmedRepeatMode = fallbackMode
+                var updated = playbackState
+                updated.repeatMode = fallbackMode
+                playbackState = updated
             }
         }
     }
@@ -182,7 +211,7 @@ class SpotifyController: MediaControllerProtocol {
         artworkRecheckTask?.cancel()
         canvasFetchTask?.cancel()
         artistMetadataFetchTask?.cancel()
-        repeatCommandTask?.cancel()
+        repeatWriteWorkerTask?.cancel()
         repeatSyncTask?.cancel()
         sessionChangeCancellable?.cancel()
         webAPIAuthCancellable?.cancel()
@@ -207,129 +236,324 @@ class SpotifyController: MediaControllerProtocol {
     }
 
     func toggleRepeat() async {
-        let setup: (
-            controller: any SpotifyRepeatControlling,
-            shouldUseWebAPI: Bool,
-            targetMode: RepeatMode,
-            rollbackMode: RepeatMode,
-            generation: Int
-        ) = await MainActor.run {
+        let dispatch: (workerToAwait: Task<Void, Never>?, fallbackAppleScript: Bool) = await MainActor.run {
             let controller = self.repeatControllerProvider()
             let shouldUseWebAPI = controller.canUsePlaybackAPI && !self.isWebAPIWriteFallbackActive
-            self.repeatRequestGeneration += 1
-            let generation = self.repeatRequestGeneration
+            self.repeatRequestGeneration &+= 1
 
             guard shouldUseWebAPI else {
-                self.repeatCommandTask?.cancel()
-                self.repeatCommandTask = nil
-                self.repeatSyncTask?.cancel()
-                self.repeatSyncTask = nil
-                self.pendingRepeatTransition = nil
-                return (controller, false, .off, self.playbackState.repeatMode, generation)
+                self.desiredRepeatTarget = nil
+                self.pendingProvisionalClickCount = 0
+                self.confirmedRepeatHold = nil
+                if !self.isRepeatSyncInFlight {
+                    self.repeatSyncTask?.cancel()
+                    self.repeatSyncTask = nil
+                }
+                return (nil, true)
             }
 
-            let currentMode = self.playbackState.repeatMode
-            let rollbackMode = self.pendingRepeatTransition?.rollbackMode ?? currentMode
-            let targetMode = currentMode.nextMode
+            let targetMode = self.playbackState.repeatMode.nextMode
+            self.desiredRepeatTarget = targetMode
+            self.confirmedRepeatHold = nil
+            if !self.hasResolvedWebAPIRepeatForCurrentRun && self.lastObservedAppleScriptRepeating == true {
+                self.pendingProvisionalClickCount += 1
+            }
 
-            self.repeatSyncTask?.cancel()
-            self.repeatSyncTask = nil
-            self.repeatCommandTask?.cancel()
-
-            self.pendingRepeatTransition = PendingRepeatTransition(
-                target: targetMode,
-                rollbackMode: rollbackMode,
-                generation: generation,
-                holdUntil: Date().addingTimeInterval(self.optimisticRepeatHoldDuration),
-                confirmedByAPI: false
-            )
+            // Cancel any sleeping trailing sync, but keep an already in-flight
+            // read alive so the worker can reuse it for session/provisional
+            // verification instead of firing a duplicate GET.
+            if !self.isRepeatSyncInFlight {
+                self.repeatSyncTask?.cancel()
+                self.repeatSyncTask = nil
+            }
 
             var updated = self.playbackState
             updated.repeatMode = targetMode
             self.playbackState = updated
 
-            return (controller, true, targetMode, rollbackMode, generation)
+            if self.repeatWriteWorkerTask == nil {
+                self.repeatWriteWorkerTask = Task { [weak self] in
+                    await self?.drainRepeatWriteQueue()
+                }
+            }
+
+            return (self.repeatWriteWorkerTask, false)
         }
 
-        guard setup.shouldUseWebAPI else {
+        guard !dispatch.fallbackAppleScript else {
             await executeAndRefresh("set repeating to not repeating")
             return
         }
 
-        let commandTask = Task { [weak self] in
-            guard let self else { return }
+        await dispatch.workerToAwait?.value
+    }
 
-            if self.repeatCommandDebounceDelay > .zero {
-                do {
-                    try await Task.sleep(for: self.repeatCommandDebounceDelay)
-                } catch {
-                    return
+    /// Serializes `PUT /me/player/repeat` dispatches so an older in-flight
+    /// request can never complete on Spotify after a newer click, while
+    /// coalescing multiple rapid clicks into the latest queued target.
+    private func drainRepeatWriteQueue() async {
+        if repeatCommandDebounceDelay > .zero {
+            do {
+                try await Task.sleep(for: repeatCommandDebounceDelay)
+            } catch {
+                await MainActor.run {
+                    self.desiredRepeatTarget = nil
+                    self.inFlightRepeatTarget = nil
+                    self.pendingProvisionalClickCount = 0
+                    self.repeatWriteWorkerTask = nil
                 }
+                return
+            }
+        }
+
+        // Before issuing the first Web API write for a track or while startup
+        // repeat mode is still provisional, verify the active Web API playback
+        // session matches the desktop player shown in Atoll and capture its
+        // `device_id`.
+        let preflight = await resolveSessionBeforeWriteIfNeeded()
+        switch preflight {
+        case .proceed:
+            break
+        case .fallbackAppleScript(let command):
+            await executeAndRefresh(command)
+            return
+        case .reconcileUnavailable:
+            await updatePlaybackInfo()
+            return
+        case .stop:
+            return
+        }
+
+        while true {
+            let step: (controller: any SpotifyRepeatControlling, target: RepeatMode, deviceID: String?)? = await MainActor.run {
+                guard let target = self.desiredRepeatTarget else {
+                    self.inFlightRepeatTarget = nil
+                    self.repeatWriteWorkerTask = nil
+                    return nil
+                }
+                let controller = self.repeatControllerProvider()
+                guard controller.canUsePlaybackAPI && !self.isWebAPIWriteFallbackActive else {
+                    self.desiredRepeatTarget = nil
+                    self.inFlightRepeatTarget = nil
+                    self.pendingProvisionalClickCount = 0
+                    self.repeatWriteWorkerTask = nil
+                    return nil
+                }
+                self.desiredRepeatTarget = nil
+                self.inFlightRepeatTarget = target
+                return (controller, target, self.verifiedDeviceID)
             }
 
-            guard !Task.isCancelled else { return }
-            let stillCurrent = await MainActor.run { self.repeatRequestGeneration == setup.generation }
-            guard stillCurrent else { return }
+            guard let step else { return }
 
-            let result = await setup.controller.setRepeatMode(setup.targetMode)
-            guard !Task.isCancelled else { return }
+            let result = await step.controller.setRepeatMode(step.target, deviceID: step.deviceID)
 
-            enum Action {
-                case none
+            enum PostWriteAction {
+                case continueLoop
+                case finish
                 case fallbackAppleScript(String)
+                case reconcileUnavailable
             }
 
-            let action: Action = await MainActor.run {
-                guard self.repeatRequestGeneration == setup.generation else { return .none }
+            let action: PostWriteAction = await MainActor.run {
+                self.inFlightRepeatTarget = nil
+                let hasQueuedFollowUp = self.desiredRepeatTarget != nil
 
                 switch result {
                 case .succeeded:
                     let now = Date()
+                    self.lastConfirmedRepeatMode = step.target
+                    self.hasResolvedWebAPIRepeatForCurrentRun = true
+                    self.pendingProvisionalClickCount = 0
                     self.lastRepeatSyncDate = now
-                    if var pending = self.pendingRepeatTransition, pending.generation == setup.generation {
-                        pending.confirmedByAPI = true
-                        pending.holdUntil = now.addingTimeInterval(self.optimisticRepeatHoldDuration)
-                        self.pendingRepeatTransition = pending
+                    if hasQueuedFollowUp {
+                        return .continueLoop
                     }
-                    return .none
+                    self.confirmedRepeatHold = ConfirmedRepeatHold(
+                        target: step.target,
+                        holdUntil: now.addingTimeInterval(self.optimisticRepeatHoldDuration)
+                    )
+                    if self.playbackState.repeatMode != step.target {
+                        var updated = self.playbackState
+                        updated.repeatMode = step.target
+                        self.playbackState = updated
+                    }
+                    self.repeatWriteWorkerTask = nil
+                    return .finish
 
-                case .insufficientScope, .premiumRequired, .noActiveDevice:
+                case .insufficientScope, .premiumRequired, .forbidden, .noActiveDevice:
                     if result == .premiumRequired {
                         self.isWebAPIWriteFallbackActive = true
                     }
-                    self.pendingRepeatTransition = nil
-                    self.lastRepeatSyncDate = Date()
-                    let fallbackCommand: String
-                    if setup.targetMode == .off {
-                        fallbackCommand = "set repeating to false"
-                    } else if setup.rollbackMode == .off {
-                        fallbackCommand = "set repeating to true"
-                    } else {
-                        fallbackCommand = "set repeating to false"
+                    if result == .noActiveDevice {
+                        self.verifiedSessionTrackURI = nil
+                        self.verifiedDeviceID = nil
                     }
-                    return .fallbackAppleScript(fallbackCommand)
+                    let finalDesired = self.desiredRepeatTarget ?? step.target
+                    let command = self.prepareAppleScriptFallback(finalDesiredTarget: finalDesired)
+                    return .fallbackAppleScript(command)
 
                 case .unavailable:
-                    self.pendingRepeatTransition = nil
+                    if hasQueuedFollowUp {
+                        return .continueLoop
+                    }
+                    self.confirmedRepeatHold = nil
+                    self.pendingProvisionalClickCount = 0
+                    self.repeatWriteWorkerTask = nil
                     var reverted = self.playbackState
-                    reverted.repeatMode = setup.rollbackMode
+                    reverted.repeatMode = self.lastConfirmedRepeatMode
                     self.playbackState = reverted
-                    return .none
+                    return .reconcileUnavailable
                 }
             }
 
-            if case .fallbackAppleScript(let command) = action {
-                await self.executeAndRefresh(command)
+            switch action {
+            case .continueLoop:
+                continue
+            case .finish:
+                return
+            case .fallbackAppleScript(let command):
+                await executeAndRefresh(command)
+                return
+            case .reconcileUnavailable:
+                await updatePlaybackInfo()
+                return
             }
         }
+    }
 
-        await MainActor.run {
-            if self.repeatRequestGeneration == setup.generation {
-                self.repeatCommandTask = commandTask
-            }
+    private enum PreWriteResolution {
+        case proceed
+        case fallbackAppleScript(String)
+        case reconcileUnavailable
+        case stop
+    }
+
+    private func resolveSessionBeforeWriteIfNeeded() async -> PreWriteResolution {
+        let check: (
+            needsRead: Bool,
+            controller: any SpotifyRepeatControlling,
+            inFlightSync: Task<SpotifyPlaybackReadResult?, Never>?
+        ) = await MainActor.run {
+            let controller = self.repeatControllerProvider()
+            let needsSessionMatch = self.currentDisplayedTrackURI != nil
+                && self.verifiedSessionTrackURI != self.currentDisplayedTrackURI
+            let needsProvisionalResolve = !self.hasResolvedWebAPIRepeatForCurrentRun
+                && self.lastObservedAppleScriptRepeating == true
+            return (
+                needsSessionMatch || needsProvisionalResolve,
+                controller,
+                self.isRepeatSyncInFlight ? self.repeatSyncTask : nil
+            )
         }
 
-        await commandTask.value
+        guard check.needsRead else { return .proceed }
+
+        let readResult: SpotifyPlaybackReadResult
+        if let existingSync = check.inFlightSync, let existingResult = await existingSync.value {
+            readResult = existingResult
+        } else {
+            readResult = await check.controller.playbackState()
+        }
+
+        return await MainActor.run {
+            guard let desired = self.desiredRepeatTarget else {
+                self.repeatWriteWorkerTask = nil
+                return .stop
+            }
+
+            switch readResult {
+            case .snapshot(let snapshot):
+                guard self.matchesDisplayedPlayback(snapshot), !snapshot.isDeviceRestricted else {
+                    self.verifiedSessionTrackURI = nil
+                    self.verifiedDeviceID = nil
+                    let command = self.prepareAppleScriptFallback(finalDesiredTarget: desired)
+                    return .fallbackAppleScript(command)
+                }
+
+                self.verifiedSessionTrackURI = self.currentDisplayedTrackURI
+                self.verifiedDeviceID = snapshot.deviceID
+                self.hasResolvedWebAPIRepeatForCurrentRun = true
+                self.lastRepeatSyncDate = Date()
+
+                if !(snapshot.repeatMode == .off && self.lastObservedAppleScriptRepeating == true) {
+                    self.lastConfirmedRepeatMode = snapshot.repeatMode
+                }
+
+                if self.pendingProvisionalClickCount > 0 {
+                    var resolvedTarget = self.lastConfirmedRepeatMode
+                    for _ in 0..<self.pendingProvisionalClickCount {
+                        resolvedTarget = resolvedTarget.nextMode
+                    }
+                    self.pendingProvisionalClickCount = 0
+                    self.desiredRepeatTarget = resolvedTarget
+                    if self.playbackState.repeatMode != resolvedTarget {
+                        var updated = self.playbackState
+                        updated.repeatMode = resolvedTarget
+                        self.playbackState = updated
+                    }
+                }
+                return .proceed
+
+            case .noActiveDevice, .insufficientScope, .forbidden:
+                self.verifiedSessionTrackURI = nil
+                self.verifiedDeviceID = nil
+                let command = self.prepareAppleScriptFallback(finalDesiredTarget: desired)
+                return .fallbackAppleScript(command)
+
+            case .unavailable:
+                self.desiredRepeatTarget = nil
+                self.pendingProvisionalClickCount = 0
+                self.confirmedRepeatHold = nil
+                self.repeatWriteWorkerTask = nil
+                var reverted = self.playbackState
+                reverted.repeatMode = self.lastConfirmedRepeatMode
+                self.playbackState = reverted
+                return .reconcileUnavailable
+            }
+        }
+    }
+
+    @MainActor
+    private func prepareAppleScriptFallback(finalDesiredTarget: RepeatMode) -> String {
+        desiredRepeatTarget = nil
+        inFlightRepeatTarget = nil
+        pendingProvisionalClickCount = 0
+        confirmedRepeatHold = nil
+        lastRepeatSyncDate = Date()
+        repeatWriteWorkerTask = nil
+
+        let fallbackMode: RepeatMode
+        let fallbackCommand: String
+        if finalDesiredTarget == .off {
+            fallbackMode = .off
+            fallbackCommand = "set repeating to false"
+        } else if lastConfirmedRepeatMode == .off {
+            fallbackMode = .all
+            fallbackCommand = "set repeating to true"
+        } else {
+            fallbackMode = .off
+            fallbackCommand = "set repeating to false"
+        }
+
+        // Apply the fallback target immediately so even if the subsequent
+        // AppleScript refresh fails, the UI never remains stuck on `.one`.
+        lastConfirmedRepeatMode = fallbackMode
+        var updated = playbackState
+        updated.repeatMode = fallbackMode
+        playbackState = updated
+        return fallbackCommand
+    }
+
+    @MainActor
+    private func matchesDisplayedPlayback(_ snapshot: SpotifyPlaybackSnapshot) -> Bool {
+        guard let displayedURI = currentDisplayedTrackURI, !displayedURI.isEmpty else {
+            return true
+        }
+        guard let apiURI = snapshot.trackURI, !apiURI.isEmpty else {
+            return false
+        }
+        return apiURI.caseInsensitiveCompare(displayedURI) == .orderedSame
     }
 
     func isActive() -> Bool {
@@ -361,6 +585,11 @@ class SpotifyController: MediaControllerProtocol {
     }
 
     func updatePlaybackInfo() async {
+        let fetchContext: (snapshotGeneration: UInt64, repeatGeneration: UInt64) = await MainActor.run {
+            self.playbackInfoFetchGeneration &+= 1
+            return (self.playbackInfoFetchGeneration, self.repeatRequestGeneration)
+        }
+
         guard let descriptor = try? await fetchPlaybackInfoAsync() else { return }
         guard descriptor.numberOfItems >= 11 else { return }
 
@@ -376,6 +605,11 @@ class SpotifyController: MediaControllerProtocol {
         let trackIdentifier = descriptor.atIndex(10)?.stringValue ?? ""
         let spotifyURLString = descriptor.atIndex(11)?.stringValue ?? ""
         let trackURI = Self.canonicalTrackURI(from: trackIdentifier, spotifyURLString: spotifyURLString)
+        let displayedItemURI: String? = {
+            if !trackURI.isEmpty { return trackURI }
+            let trimmed = trackIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.hasPrefix("spotify:") ? trimmed : nil
+        }()
         let cachedArtistResult = await trackMetadataResolver.cachedArtistResult(for: trackURI)
         let displayArtist = cachedArtistResult?.displayName ?? currentTrackArtist
 
@@ -399,35 +633,57 @@ class SpotifyController: MediaControllerProtocol {
             ? nil
             : spotifyURLString.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let isSameCanvasTrack = trackURI == currentCanvasTrackURI
-
-        if !isSameCanvasTrack {
-            currentCanvasTrackURI = trackURI.isEmpty ? nil : trackURI
-            canvasFetchTask?.cancel()
-            canvasFetchTask = nil
-        }
-
-        let isSameArtistTrack = trackURI == currentArtistTrackURI
-
-        if !isSameArtistTrack {
-            currentArtistTrackURI = trackURI.isEmpty ? nil : trackURI
-            artistMetadataFetchTask?.cancel()
-            artistMetadataFetchTask = nil
-        }
-
         // Merge the artwork, live-artwork-URL, and repeat-mode carryover against
         // the freshest baseline on the main actor, immediately before publishing —
         // reading self.playbackState earlier and publishing later left a window
-        // where a concurrent update (e.g. the artwork fetch task below or an
-        // optimistic repeat toggle) could be overwritten by this older snapshot.
+        // where a concurrent update (e.g. the artwork fetch task below, an
+        // optimistic repeat toggle, or a newer AppleScript snapshot) could be
+        // overwritten by this older snapshot.
         let baseState = state
-        let mergeResult: (state: PlaybackState, shouldSyncRepeat: Bool, forceSync: Bool) = await MainActor.run { [weak self, baseState] in
-            guard let self else { return (baseState, false, false) }
+        let mergeResult: (state: PlaybackState?, shouldSyncRepeat: Bool, forceSync: Bool) = await MainActor.run { [weak self, baseState] in
+            guard let self else { return (nil, false, false) }
+            // Discard superseded AppleScript snapshots that started before a
+            // newer sample already landed, so an older `repeating = true`
+            // cannot undo a fresher `repeating = false`.
+            guard fetchContext.snapshotGeneration >= self.lastAppliedPlaybackInfoGeneration else {
+                return (nil, false, false)
+            }
+            self.lastAppliedPlaybackInfoGeneration = fetchContext.snapshotGeneration
+
+            let isSameCanvasTrack = trackURI == self.currentCanvasTrackURI
+            if !isSameCanvasTrack {
+                self.currentCanvasTrackURI = trackURI.isEmpty ? nil : trackURI
+                self.canvasFetchTask?.cancel()
+                self.canvasFetchTask = nil
+            }
+
+            let isSameArtistTrack = trackURI == self.currentArtistTrackURI
+            if !isSameArtistTrack {
+                self.currentArtistTrackURI = trackURI.isEmpty ? nil : trackURI
+                self.artistMetadataFetchTask?.cancel()
+                self.artistMetadataFetchTask = nil
+            }
+
+            if self.currentDisplayedTrackURI != displayedItemURI {
+                self.currentDisplayedTrackURI = displayedItemURI
+                if self.verifiedSessionTrackURI != displayedItemURI {
+                    self.verifiedSessionTrackURI = nil
+                    self.verifiedDeviceID = nil
+                }
+            }
+
             var merged = baseState
             if artworkURL == self.lastArtworkURL, let existingArtwork = self.playbackState.artwork {
                 merged.artwork = existingArtwork
             }
             merged.liveArtworkURL = isSameCanvasTrack ? self.playbackState.liveArtworkURL : nil
+
+            let repeatSamplePredatesToggle = fetchContext.repeatGeneration != self.repeatRequestGeneration
+            if repeatSamplePredatesToggle {
+                merged.repeatMode = self.playbackState.repeatMode
+                self.playbackState = merged
+                return (merged, false, false)
+            }
 
             let now = Date()
             let canUsePlaybackAPI = self.repeatControllerProvider().canUsePlaybackAPI
@@ -435,40 +691,59 @@ class SpotifyController: MediaControllerProtocol {
             self.lastObservedAppleScriptRepeating = isRepeating
             let flippedOn = isRepeating && previousAppleScriptRepeating != true
 
-            if let pending = self.pendingRepeatTransition {
-                if now < pending.holdUntil {
-                    if pending.confirmedByAPI && pending.target == .off && !isRepeating {
-                        self.pendingRepeatTransition = nil
+            let hasActiveWrite = self.desiredRepeatTarget != nil || self.inFlightRepeatTarget != nil
+            if !isRepeating {
+                self.hasResolvedWebAPIRepeatForCurrentRun = true
+                if !hasActiveWrite {
+                    self.repeatSyncTask?.cancel()
+                    self.repeatSyncTask = nil
+                    self.isRepeatSyncInFlight = false
+                }
+            } else if flippedOn && !hasActiveWrite && self.confirmedRepeatHold == nil {
+                self.hasResolvedWebAPIRepeatForCurrentRun = false
+            }
+
+            if let activeWriteTarget = self.desiredRepeatTarget ?? self.inFlightRepeatTarget {
+                // Keep the optimistic target for the entire lifetime of a
+                // queued or in-flight write; never let a timeout drop it early.
+                merged.repeatMode = activeWriteTarget
+            } else if let hold = self.confirmedRepeatHold {
+                if now < hold.holdUntil {
+                    if hold.target == .off && !isRepeating {
+                        self.confirmedRepeatHold = nil
+                        self.lastConfirmedRepeatMode = .off
                         merged.repeatMode = .off
                     } else {
-                        merged.repeatMode = pending.target
+                        merged.repeatMode = hold.target
                     }
                 } else {
-                    self.pendingRepeatTransition = nil
-                    merged.repeatMode = Self.resolvedRepeatMode(
+                    self.confirmedRepeatHold = nil
+                    let resolved = Self.resolvedRepeatMode(
                         appleScriptRepeating: isRepeating,
                         currentMode: self.playbackState.repeatMode,
                         canDistinguishRepeatOne: canUsePlaybackAPI
                     )
+                    self.lastConfirmedRepeatMode = resolved
+                    merged.repeatMode = resolved
                 }
             } else {
-                merged.repeatMode = Self.resolvedRepeatMode(
+                let resolved = Self.resolvedRepeatMode(
                     appleScriptRepeating: isRepeating,
                     currentMode: self.playbackState.repeatMode,
                     canDistinguishRepeatOne: canUsePlaybackAPI
                 )
-            }
-
-            if !isRepeating {
-                self.repeatSyncTask?.cancel()
-                self.repeatSyncTask = nil
+                self.lastConfirmedRepeatMode = resolved
+                merged.repeatMode = resolved
             }
 
             self.playbackState = merged
-            let shouldSyncRepeat = canUsePlaybackAPI && isRepeating && self.pendingRepeatTransition == nil
+            let shouldSyncRepeat = canUsePlaybackAPI
+                && isRepeating
+                && !hasActiveWrite
+                && self.confirmedRepeatHold == nil
             return (merged, shouldSyncRepeat, flippedOn)
         }
-        let resolvedState = mergeResult.state
+        guard let resolvedState = mergeResult.state else { return }
 
         if mergeResult.shouldSyncRepeat {
             await MainActor.run {
@@ -614,7 +889,10 @@ class SpotifyController: MediaControllerProtocol {
     private func scheduleRepeatModeSyncIfNeeded(force: Bool) {
         let controller = repeatControllerProvider()
         guard controller.canUsePlaybackAPI else { return }
-        guard pendingRepeatTransition == nil else { return }
+        guard desiredRepeatTarget == nil, inFlightRepeatTarget == nil, confirmedRepeatHold == nil else { return }
+
+        // Reuse an already in-flight GET instead of cancelling and restarting it.
+        guard !isRepeatSyncInFlight else { return }
 
         let now = Date()
         let elapsed = now.timeIntervalSince(lastRepeatSyncDate)
@@ -629,49 +907,72 @@ class SpotifyController: MediaControllerProtocol {
         }
 
         let generationAtStart = repeatRequestGeneration
-        repeatSyncTask = Task { [weak self] in
-            guard let self else { return }
+        repeatSyncTask = Task<SpotifyPlaybackReadResult?, Never> { [weak self] in
+            guard let self else { return nil }
             if delay > 0 {
                 do {
                     try await Task.sleep(for: .seconds(delay))
                 } catch {
-                    return
+                    return nil
                 }
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return nil }
 
             let canProceed = await MainActor.run {
-                self.repeatRequestGeneration == generationAtStart
-                    && self.pendingRepeatTransition == nil
-                    && self.lastObservedAppleScriptRepeating != false
+                guard self.repeatRequestGeneration == generationAtStart,
+                      self.desiredRepeatTarget == nil,
+                      self.inFlightRepeatTarget == nil,
+                      self.confirmedRepeatHold == nil,
+                      self.lastObservedAppleScriptRepeating != false
+                else {
+                    self.repeatSyncTask = nil
+                    return false
+                }
+                self.isRepeatSyncInFlight = true
+                self.lastRepeatSyncDate = Date()
+                return true
             }
-            guard canProceed else {
-                await MainActor.run { self.repeatSyncTask = nil }
-                return
-            }
+            guard canProceed else { return nil }
 
-            let result = await controller.playbackRepeatMode()
-            guard !Task.isCancelled else { return }
+            let result = await controller.playbackState()
 
             await MainActor.run {
+                self.isRepeatSyncInFlight = false
                 self.repeatSyncTask = nil
-                guard self.repeatRequestGeneration == generationAtStart,
-                      self.pendingRepeatTransition == nil
+                self.lastRepeatSyncDate = Date()
+
+                guard !Task.isCancelled,
+                      self.repeatRequestGeneration == generationAtStart,
+                      self.desiredRepeatTarget == nil,
+                      self.inFlightRepeatTarget == nil,
+                      self.confirmedRepeatHold == nil
                 else { return }
 
-                self.lastRepeatSyncDate = Date()
-                // Local AppleScript is already authoritative for on vs. off;
-                // `GET /me/player` only disambiguates `.all` vs. `.one` when
-                // desktop reports repeating = true, so ignore a lagging cloud
-                // `.off` while local AppleScript says repeating is active.
-                if case .repeatMode(let apiMode) = result,
-                   !(apiMode == .off && self.lastObservedAppleScriptRepeating == true),
-                   self.playbackState.repeatMode != apiMode {
-                    var updated = self.playbackState
-                    updated.repeatMode = apiMode
-                    self.playbackState = updated
+                if case .snapshot(let snapshot) = result {
+                    guard self.matchesDisplayedPlayback(snapshot) else {
+                        self.verifiedSessionTrackURI = nil
+                        self.verifiedDeviceID = nil
+                        return
+                    }
+                    self.verifiedSessionTrackURI = self.currentDisplayedTrackURI
+                    self.verifiedDeviceID = snapshot.deviceID
+                    self.hasResolvedWebAPIRepeatForCurrentRun = true
+
+                    // Local AppleScript is already authoritative for on vs. off;
+                    // `GET /me/player` only disambiguates `.all` vs. `.one` when
+                    // desktop reports repeating = true, so ignore a lagging cloud
+                    // `.off` while local AppleScript says repeating is active.
+                    if !(snapshot.repeatMode == .off && self.lastObservedAppleScriptRepeating == true) {
+                        self.lastConfirmedRepeatMode = snapshot.repeatMode
+                        if self.playbackState.repeatMode != snapshot.repeatMode {
+                            var updated = self.playbackState
+                            updated.repeatMode = snapshot.repeatMode
+                            self.playbackState = updated
+                        }
+                    }
                 }
             }
+            return result
         }
     }
     private func executeCommand(_ command: String) async {
