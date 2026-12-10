@@ -24,6 +24,7 @@ import Security
 /// tested without a live OAuth session or network transport.
 @MainActor
 protocol SpotifyRepeatControlling: AnyObject {
+    var currentSessionGeneration: UInt64 { get }
     var canUsePlaybackAPI: Bool { get }
     func playbackState() async -> SpotifyPlaybackReadResult
     func setRepeatMode(_ mode: RepeatMode, deviceID: String?) async -> SpotifyPlaybackWriteResult
@@ -160,6 +161,10 @@ final class SpotifyLibraryManager: ObservableObject, SpotifyRepeatControlling {
     }
 
     // MARK: - Playback Repeat
+
+    var currentSessionGeneration: UInt64 {
+        oauth.sessionGeneration
+    }
 
     var canUsePlaybackAPI: Bool {
         isAuthenticated && !needsReconnectForPlaybackScopes

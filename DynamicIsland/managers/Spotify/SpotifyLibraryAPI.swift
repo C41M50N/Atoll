@@ -279,6 +279,15 @@ final class SpotifyLibraryAPI {
         return result.data
     }
 
+    private func canDispatchNow(scheduledRetryDeadline: Date?) -> Bool {
+        if let scheduledRetryDeadline {
+            // A retry that just finished sleeping its own Retry-After window
+            // may proceed unless a later 429 pushed the shared backoff further.
+            return rateLimitBackoffUntil <= scheduledRetryDeadline
+        }
+        return nowProvider() >= rateLimitBackoffUntil
+    }
+
     /// 401 and 429 carry separate retry budgets so a 401 -> 429 -> 401 sequence
     /// cannot loop. Every request and its retries are bound to the originating
     /// session generation so a 401/429 from a disconnected account can never be
@@ -291,19 +300,14 @@ final class SpotifyLibraryAPI {
         expectedSessionGeneration: UInt64? = nil,
         scheduledRetryDeadline: Date? = nil
     ) async -> (data: Data, response: HTTPURLResponse)? {
-        if let scheduledRetryDeadline {
-            // A retry that just finished sleeping its own Retry-After window
-            // may proceed unless a later 429 pushed the shared backoff further.
-            guard rateLimitBackoffUntil <= scheduledRetryDeadline else { return nil }
-        } else {
-            guard nowProvider() >= rateLimitBackoffUntil else { return nil }
-        }
+        guard canDispatchNow(scheduledRetryDeadline: scheduledRetryDeadline) else { return nil }
 
         let sessionGeneration = expectedSessionGeneration ?? tokenProvider.currentSessionGeneration
         guard tokenProvider.currentSessionGeneration == sessionGeneration else { return nil }
 
         guard let accessToken = await tokenProvider.validAccessToken(forceRefresh: false),
               tokenProvider.currentSessionGeneration == sessionGeneration,
+              canDispatchNow(scheduledRetryDeadline: scheduledRetryDeadline),
               let url = URL(string: "\(Self.baseURL)\(path)")
         else { return nil }
 
