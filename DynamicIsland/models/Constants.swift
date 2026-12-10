@@ -1365,6 +1365,7 @@ extension Defaults.Keys {
     static let spotifyLibraryAccessToken = Key<String>("spotifyLibraryAccessToken", default: "")
     static let spotifyLibraryRefreshToken = Key<String>("spotifyLibraryRefreshToken", default: "")
     static let spotifyLibraryTokenExpiration = Key<Double>("spotifyLibraryTokenExpiration", default: 0)
+    static let spotifyLibraryGrantedScopes = Key<String>("spotifyLibraryGrantedScopes", default: "")
     
     // MARK: Bluetooth Audio Devices
     static let showBluetoothDeviceConnections = Key<Bool>("showBluetoothDeviceConnections", default: true)

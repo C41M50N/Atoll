@@ -837,6 +837,8 @@ struct MusicControlsView: View {
             ) {
                 MusicManager.shared.toggleRepeat()
             }
+            .accessibilityLabel(musicManager.repeatMode.accessibilityLabel)
+            .accessibilityValue(musicManager.repeatMode.accessibilityValue)
         case .mediaOutput:
             MediaOutputPickerButton()
         case .airPlay:

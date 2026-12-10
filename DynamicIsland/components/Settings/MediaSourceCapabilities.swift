@@ -80,7 +80,7 @@ enum MediaSourceCapabilities {
         case .spotify:
             return .init(name: String(localized: "Spotify"),
                          favoriting: .full, shuffle: .full, repeatMode: .full,
-                         note: String(localized: "Favouriting uses the Spotify account connected in settings; Spotify's own app offers no local way to do it."))
+                         note: String(localized: "Favouriting and Repeat 1 use the Spotify Web API account configured under the Spotify music source (Repeat 1 requires Spotify Premium; without sign-in, repeat toggles on/off via AppleScript)."))
         case .youtubeMusic:
             return .init(name: String(localized: "YouTube Music"),
                          favoriting: .full, shuffle: .full, repeatMode: .full,

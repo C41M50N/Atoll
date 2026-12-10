@@ -20,26 +20,61 @@ import Defaults
 import Foundation
 import Security
 
+/// Narrow seam for Spotify repeat-mode control so `SpotifyController` can be
+/// tested without a live OAuth session or network transport.
+@MainActor
+protocol SpotifyRepeatControlling: AnyObject {
+    var currentSessionGeneration: UInt64 { get }
+    var canUsePlaybackAPI: Bool { get }
+    func playbackState(expectedSessionGeneration: UInt64?) async -> SpotifyPlaybackReadResult
+    func availableDevices(expectedSessionGeneration: UInt64?) async -> SpotifyPlaybackDevicesResult
+    func transferPlayback(to deviceID: String, play: Bool, expectedSessionGeneration: UInt64?) async -> SpotifyPlaybackWriteResult
+    func setRepeatMode(_ mode: RepeatMode, deviceID: String?, expectedSessionGeneration: UInt64?) async -> SpotifyPlaybackWriteResult
+}
+
+extension SpotifyRepeatControlling {
+    func availableDevices(expectedSessionGeneration: UInt64?) async -> SpotifyPlaybackDevicesResult {
+        .unavailable
+    }
+
+    func transferPlayback(to deviceID: String, play: Bool, expectedSessionGeneration: UInt64?) async -> SpotifyPlaybackWriteResult {
+        .unavailable
+    }
+}
+
 /// Official Spotify Web API access via OAuth 2.0 PKCE, scoped to the user's
-/// Liked Songs (user-library-read / user-library-modify). Independent from
-/// SpotifyAuthManager's sp_dc cookie session: Spotify rejects those web-player
-/// tokens on api.spotify.com, so the like button needs a registered app token.
+/// Liked Songs (`user-library-read` / `user-library-modify`) and playback
+/// repeat state (`user-read-playback-state` / `user-modify-playback-state`).
+/// Independent from SpotifyAuthManager's sp_dc cookie session: Spotify rejects
+/// those web-player tokens on api.spotify.com, so Web API controls need a
+/// registered app token.
 ///
 /// Coordinates SpotifyOAuthService (auth) and SpotifyLibraryAPI (calls), and
 /// publishes raw state; the settings view owns all user-facing wording.
 @MainActor
-final class SpotifyLibraryManager: ObservableObject {
-    static let shared = SpotifyLibraryManager()
+final class SpotifyLibraryManager: ObservableObject, SpotifyRepeatControlling {
+    static let shared: SpotifyLibraryManager = {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return SpotifyLibraryManager(tokenStore: EphemeralSpotifyTokenStore())
+        }
+        return SpotifyLibraryManager()
+    }()
 
     static let redirectURI = SpotifyOAuthService.redirectURI
 
     @Published private(set) var isAuthenticated = false
     @Published private(set) var isAuthorizing = false
+    @Published private(set) var needsReconnectForPlaybackScopes = false
     @Published private(set) var error: SpotifyLibraryError?
 
     private let tokenStore: SpotifyTokenStoring
     private let oauth: SpotifyOAuthService
     private let api: SpotifyLibraryAPI
+    /// Session generation for which Spotify explicitly returned an
+    /// insufficient-scope 403. Cleared only when the authorization is replaced
+    /// or disconnected, so an ordinary token refresh cannot clear a confirmed
+    /// scope rejection.
+    private var insufficientScopeSessionGeneration: UInt64?
 
     /// Use `.shared`. The injectable initializer exists for tests: a second live
     /// instance would race the first over Spotify's rotating refresh token.
@@ -98,6 +133,8 @@ final class SpotifyLibraryManager: ObservableObject {
         Task {
             do {
                 try await oauth.authorize(clientID: clientID)
+                insufficientScopeSessionGeneration = nil
+                api.resetRateLimitBackoff()
                 error = nil
             } catch SpotifyLibraryError.canceled {
                 // The user closed the login window; not an error.
@@ -116,8 +153,10 @@ final class SpotifyLibraryManager: ObservableObject {
     /// the app itself at spotify.com/account/apps.
     func disconnect() {
         oauth.clearTokens()
+        api.resetRateLimitBackoff()
         Defaults[.spotifyLibraryAccessToken] = ""
         Defaults[.spotifyLibraryRefreshToken] = ""
+        insufficientScopeSessionGeneration = nil
         error = nil
         refreshAuthenticationState()
     }
@@ -133,10 +172,141 @@ final class SpotifyLibraryManager: ObservableObject {
         await api.setTrackSaved(saved, trackID: trackID)
     }
 
+    // MARK: - Playback Repeat
+
+    var currentSessionGeneration: UInt64 {
+        oauth.sessionGeneration
+    }
+
+    var canUsePlaybackAPI: Bool {
+        isAuthenticated && !needsReconnectForPlaybackScopes
+    }
+
+    func playbackState(expectedSessionGeneration: UInt64? = nil) async -> SpotifyPlaybackReadResult {
+        let generation = expectedSessionGeneration ?? oauth.sessionGeneration
+        guard oauth.sessionGeneration == generation else {
+            return .unavailable
+        }
+        guard canUsePlaybackAPI else {
+            return isAuthenticated ? .insufficientScope : .unavailable
+        }
+        let result = await api.playbackState(expectedSessionGeneration: generation)
+        guard oauth.sessionGeneration == generation else {
+            return .unavailable
+        }
+        if result == .insufficientScope {
+            markInsufficientPlaybackScope(for: generation)
+        }
+        return result
+    }
+
+    func availableDevices(expectedSessionGeneration: UInt64? = nil) async -> SpotifyPlaybackDevicesResult {
+        let generation = expectedSessionGeneration ?? oauth.sessionGeneration
+        guard oauth.sessionGeneration == generation else {
+            return .unavailable
+        }
+        guard canUsePlaybackAPI else {
+            return isAuthenticated ? .insufficientScope : .unavailable
+        }
+        let result = await api.availableDevices(expectedSessionGeneration: generation)
+        guard oauth.sessionGeneration == generation else {
+            return .unavailable
+        }
+        if result == .insufficientScope {
+            markInsufficientPlaybackScope(for: generation)
+        }
+        return result
+    }
+
+    func transferPlayback(
+        to deviceID: String,
+        play: Bool = false,
+        expectedSessionGeneration: UInt64? = nil
+    ) async -> SpotifyPlaybackWriteResult {
+        let generation = expectedSessionGeneration ?? oauth.sessionGeneration
+        guard oauth.sessionGeneration == generation else {
+            return .unavailable
+        }
+        guard canUsePlaybackAPI else {
+            return isAuthenticated ? .insufficientScope : .unavailable
+        }
+        let result = await api.transferPlayback(
+            to: deviceID,
+            play: play,
+            expectedSessionGeneration: generation
+        )
+        guard oauth.sessionGeneration == generation else {
+            return .unavailable
+        }
+        if result == .insufficientScope {
+            markInsufficientPlaybackScope(for: generation)
+        }
+        return result
+    }
+
+    func setRepeatMode(
+        _ mode: RepeatMode,
+        deviceID: String? = nil,
+        expectedSessionGeneration: UInt64? = nil
+    ) async -> SpotifyPlaybackWriteResult {
+        let generation = expectedSessionGeneration ?? oauth.sessionGeneration
+        guard oauth.sessionGeneration == generation else {
+            return .unavailable
+        }
+        guard canUsePlaybackAPI else {
+            return isAuthenticated ? .insufficientScope : .unavailable
+        }
+        let result = await api.setRepeatMode(
+            mode,
+            deviceID: deviceID,
+            expectedSessionGeneration: generation
+        )
+        guard oauth.sessionGeneration == generation else {
+            return .unavailable
+        }
+        if result == .insufficientScope {
+            markInsufficientPlaybackScope(for: generation)
+        }
+        return result
+    }
+
+    private func markInsufficientPlaybackScope(for generation: UInt64) {
+        guard oauth.sessionGeneration == generation, isAuthenticated else { return }
+        insufficientScopeSessionGeneration = generation
+        needsReconnectForPlaybackScopes = true
+    }
+
     // MARK: - State
 
     private func refreshAuthenticationState() {
         let hasRefreshToken = !(tokenStore.read(.refreshToken) ?? "").isEmpty
         isAuthenticated = hasRefreshToken && !configuredClientID.isEmpty
+
+        guard isAuthenticated else {
+            insufficientScopeSessionGeneration = nil
+            needsReconnectForPlaybackScopes = false
+            return
+        }
+
+        if insufficientScopeSessionGeneration == oauth.sessionGeneration {
+            needsReconnectForPlaybackScopes = true
+            return
+        }
+
+        let grantedScopes = Defaults[.spotifyLibraryGrantedScopes]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if grantedScopes.isEmpty {
+            needsReconnectForPlaybackScopes = false
+        } else {
+            needsReconnectForPlaybackScopes = !SpotifyOAuthService.hasPlaybackScopes(in: grantedScopes)
+        }
     }
+}
+
+/// Used for `SpotifyLibraryManager.shared` when launched as an XCTest host so
+/// test runs never touch the developer's login Keychain or block on Keychain ACLs.
+private struct EphemeralSpotifyTokenStore: SpotifyTokenStoring {
+    func read(_ account: SpotifyTokenAccount) -> String? { nil }
+    @discardableResult func write(_ value: String, account: SpotifyTokenAccount) -> OSStatus { errSecSuccess }
+    @discardableResult func delete(_ account: SpotifyTokenAccount) -> OSStatus { errSecSuccess }
 }

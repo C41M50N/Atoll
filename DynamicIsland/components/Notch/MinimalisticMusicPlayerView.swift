@@ -1165,6 +1165,8 @@ private struct MinimalisticReminderDetailsView: View {
             controlButton(icon: repeatIcon, isActive: musicManager.repeatMode != .off, symbolEffect: .replace) {
                 Task { await musicManager.toggleRepeat() }
             }
+            .accessibilityLabel(musicManager.repeatMode.accessibilityLabel)
+            .accessibilityValue(musicManager.repeatMode.accessibilityValue)
         case .mediaOutput:
             MinimalisticMediaOutputButton()
         case .airPlay:

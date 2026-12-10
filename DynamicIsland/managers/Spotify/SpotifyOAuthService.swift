@@ -25,6 +25,7 @@ import Security
 /// token, so the API client stays unaware of PKCE.
 @MainActor
 protocol SpotifyTokenProviding: AnyObject {
+    var currentSessionGeneration: UInt64 { get }
     func validAccessToken(forceRefresh: Bool) async -> String?
 }
 
@@ -33,11 +34,20 @@ protocol SpotifyTokenProviding: AnyObject {
 @MainActor
 final class SpotifyOAuthService: SpotifyTokenProviding {
     static let redirectURI = "atoll-spotify://oauth-callback"
+    static let scopes = "user-library-read user-library-modify user-read-playback-state user-modify-playback-state"
+    static let requiredPlaybackScopes: Set<String> = [
+        "user-read-playback-state",
+        "user-modify-playback-state"
+    ]
 
     private static let callbackScheme = "atoll-spotify"
-    private static let scopes = "user-library-read user-library-modify"
     private static let authorizeURL = URL(string: "https://accounts.spotify.com/authorize")!
     private static let tokenURL = URL(string: "https://accounts.spotify.com/api/token")!
+
+    static func hasPlaybackScopes(in scopeString: String) -> Bool {
+        let granted = Set(scopeString.split(whereSeparator: \.isWhitespace).map(String.init))
+        return requiredPlaybackScopes.isSubset(of: granted)
+    }
 
     /// Treat a token as expired this many seconds early, so a request sent just
     /// under the wire cannot arrive at Spotify after the real expiry.
@@ -47,6 +57,19 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
     /// originate from a background API call rather than from the manager.
     var onTokenStateChange: (() -> Void)?
 
+    /// Incremented whenever the stored authorization is cleared or replaced so
+    /// an in-flight token refresh or authorization cannot resurrect a
+    /// disconnected session or overwrite a newer account's credentials.
+    private(set) var sessionGeneration: UInt64 = 0
+    /// Session generation that owns the currently stored Keychain token pair.
+    /// While a replacement authorization-code exchange is in flight,
+    /// `sessionGeneration` advances ahead of `activeTokenSessionGeneration`,
+    /// preventing refreshes of the outgoing account's refresh token from
+    /// joining the replacement generation.
+    private var activeTokenSessionGeneration: UInt64 = 0
+
+    var currentSessionGeneration: UInt64 { sessionGeneration }
+
     private let tokenStore: SpotifyTokenStoring
     private let httpClient: SpotifyHTTPClient
     private let authSession: SpotifyAuthSessionPresenting
@@ -54,6 +77,7 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
     /// Spotify rotates the refresh token on every exchange, so concurrent
     /// refreshes must share a single in-flight request.
     private var refreshTask: Task<String?, Never>?
+    private var refreshTaskSessionGeneration: UInt64?
 
     init(
         tokenStore: SpotifyTokenStoring,
@@ -87,10 +111,15 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
             throw SpotifyLibraryError.authSessionFailed("Could not build the Spotify authorization URL.")
         }
 
+        let authGeneration = sessionGeneration
         let callbackURL = try await authSession.authenticate(
             url: url,
             callbackURLScheme: Self.callbackScheme
         )
+
+        guard sessionGeneration == authGeneration else {
+            throw SpotifyLibraryError.canceled
+        }
 
         guard let code = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)?
             .queryItems?.first(where: { $0.name == "code" })?.value
@@ -98,27 +127,59 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
             throw SpotifyLibraryError.missingAuthorizationCode
         }
 
-        try await exchangeToken(
-            body: [
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": Self.redirectURI,
-                "client_id": clientID,
-                "code_verifier": verifier
-            ],
-            grant: .authorizationCode
-        )
+        // Advance the generation before exchanging the new authorization code
+        // while keeping `activeTokenSessionGeneration` at the outgoing session
+        // until the new credentials are written. This prevents any refresh of
+        // the previous account's token from starting under the replacement
+        // generation while this exchange is in flight.
+        sessionGeneration &+= 1
+        refreshTask?.cancel()
+        refreshTask = nil
+        refreshTaskSessionGeneration = nil
+        let exchangeGeneration = sessionGeneration
+
+        do {
+            try await exchangeToken(
+                body: [
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": Self.redirectURI,
+                    "client_id": clientID,
+                    "code_verifier": verifier
+                ],
+                grant: .authorizationCode,
+                expectedSessionGeneration: exchangeGeneration
+            )
+        } catch {
+            // If the replacement code exchange failed without replacing the
+            // stored tokens and no newer session transition occurred, restore
+            // the previous token pair's eligibility to refresh.
+            if sessionGeneration == exchangeGeneration,
+               !(tokenStore.read(.refreshToken) ?? "").isEmpty {
+                activeTokenSessionGeneration = exchangeGeneration
+            }
+            throw error
+        }
     }
 
     func clearTokens() {
+        sessionGeneration &+= 1
+        activeTokenSessionGeneration = sessionGeneration
+        refreshTask?.cancel()
+        refreshTask = nil
+        refreshTaskSessionGeneration = nil
         tokenStore.delete(.accessToken)
         tokenStore.delete(.refreshToken)
         Defaults[.spotifyLibraryTokenExpiration] = 0
+        Defaults[.spotifyLibraryGrantedScopes] = ""
     }
 
     // MARK: - Tokens
 
     func validAccessToken(forceRefresh: Bool = false) async -> String? {
+        let generation = sessionGeneration
+        guard generation == activeTokenSessionGeneration else { return nil }
+
         if !forceRefresh,
            let cachedToken = tokenStore.read(.accessToken),
            !cachedToken.isEmpty,
@@ -126,8 +187,9 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
             return cachedToken
         }
 
-        if let refreshTask {
-            return await refreshTask.value
+        if let refreshTask, refreshTaskSessionGeneration == generation {
+            let token = await refreshTask.value
+            return (sessionGeneration == generation && activeTokenSessionGeneration == generation) ? token : nil
         }
 
         guard let refreshToken = tokenStore.read(.refreshToken),
@@ -145,17 +207,25 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
                         "refresh_token": refreshToken,
                         "client_id": clientID
                     ],
-                    grant: .refresh
+                    grant: .refresh,
+                    expectedSessionGeneration: generation
                 )
+                guard self.sessionGeneration == generation,
+                      self.activeTokenSessionGeneration == generation
+                else { return nil }
                 return self.tokenStore.read(.accessToken)
             } catch {
                 return nil
             }
         }
         refreshTask = task
+        refreshTaskSessionGeneration = generation
         let token = await task.value
-        refreshTask = nil
-        return token
+        if refreshTaskSessionGeneration == generation {
+            refreshTask = nil
+            refreshTaskSessionGeneration = nil
+        }
+        return (sessionGeneration == generation && activeTokenSessionGeneration == generation) ? token : nil
     }
 
     private var configuredClientID: String {
@@ -171,11 +241,13 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
         let accessToken: String
         let refreshToken: String?
         let expiresIn: Double
+        let scope: String?
 
         enum CodingKeys: String, CodingKey {
             case accessToken = "access_token"
             case refreshToken = "refresh_token"
             case expiresIn = "expires_in"
+            case scope
         }
     }
 
@@ -189,7 +261,11 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
         }
     }
 
-    private func exchangeToken(body: [String: String], grant: Grant) async throws {
+    private func exchangeToken(
+        body: [String: String],
+        grant: Grant,
+        expectedSessionGeneration: UInt64
+    ) async throws {
         var request = URLRequest(url: Self.tokenURL)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
@@ -199,14 +275,35 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
             .data(using: .utf8)
 
         let (data, httpResponse) = try await httpClient.data(for: request)
+
+        // If the user disconnected or replaced the account while the token
+        // exchange was in flight, discard both success and invalid_grant
+        // responses so we never restore stale credentials or wipe a new login.
+        guard sessionGeneration == expectedSessionGeneration else {
+            throw SpotifyLibraryError.canceled
+        }
+
         guard (200..<300).contains(httpResponse.statusCode) else {
-            throw tokenError(from: data, grant: grant)
+            throw tokenError(from: data, grant: grant, expectedSessionGeneration: expectedSessionGeneration)
         }
 
         let token = try JSONDecoder().decode(TokenResponse.self, from: data)
+        guard sessionGeneration == expectedSessionGeneration else {
+            throw SpotifyLibraryError.canceled
+        }
+
         tokenStore.write(token.accessToken, account: .accessToken)
         if let refreshToken = token.refreshToken, !refreshToken.isEmpty {
             tokenStore.write(refreshToken, account: .refreshToken)
+        }
+        if grant == .authorizationCode {
+            activeTokenSessionGeneration = expectedSessionGeneration
+        }
+        if let grantedScope = token.scope?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !grantedScope.isEmpty {
+            Defaults[.spotifyLibraryGrantedScopes] = grantedScope
+        } else if grant == .authorizationCode {
+            Defaults[.spotifyLibraryGrantedScopes] = Self.scopes
         }
         Defaults[.spotifyLibraryTokenExpiration] = Date().timeIntervalSince1970 + token.expiresIn
         onTokenStateChange?()
@@ -216,11 +313,17 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
     /// SpotifyLibraryManager); a refresh token dying server-side surfaces here as
     /// `invalid_grant`. Without clearing the pair the app would keep reporting
     /// itself connected while every like silently no-ops.
-    private func tokenError(from data: Data, grant: Grant) -> SpotifyLibraryError {
+    private func tokenError(
+        from data: Data,
+        grant: Grant,
+        expectedSessionGeneration: UInt64
+    ) -> SpotifyLibraryError {
         guard let decoded = try? JSONDecoder().decode(TokenErrorResponse.self, from: data) else {
             return .tokenExchangeFailed(URLError(.userAuthenticationRequired).localizedDescription)
         }
-        if grant == .refresh, decoded.error == "invalid_grant" {
+        if grant == .refresh,
+           decoded.error == "invalid_grant",
+           sessionGeneration == expectedSessionGeneration {
             clearTokens()
             onTokenStateChange?()
             return .refreshTokenRevoked

@@ -918,6 +918,8 @@ struct LockScreenMusicPanel: View {
             ) {
                 musicManager.toggleRepeat()
             }
+            .accessibilityLabel(musicManager.repeatMode.accessibilityLabel)
+            .accessibilityValue(musicManager.repeatMode.accessibilityValue)
         case .mediaOutput:
             mediaOutputControlButton
         case .airPlay:
