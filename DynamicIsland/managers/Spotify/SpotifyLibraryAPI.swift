@@ -140,8 +140,12 @@ final class SpotifyLibraryAPI {
 
     // MARK: - Playback Repeat
 
-    func playbackState() async -> SpotifyPlaybackReadResult {
-        guard let result = await requestResponse(method: "GET", path: "/me/player") else {
+    func playbackState(expectedSessionGeneration: UInt64? = nil) async -> SpotifyPlaybackReadResult {
+        guard let result = await requestResponse(
+            method: "GET",
+            path: "/me/player",
+            expectedSessionGeneration: expectedSessionGeneration
+        ) else {
             return .unavailable
         }
 
@@ -177,7 +181,11 @@ final class SpotifyLibraryAPI {
         }
     }
 
-    func setRepeatMode(_ mode: RepeatMode, deviceID: String? = nil) async -> SpotifyPlaybackWriteResult {
+    func setRepeatMode(
+        _ mode: RepeatMode,
+        deviceID: String? = nil,
+        expectedSessionGeneration: UInt64? = nil
+    ) async -> SpotifyPlaybackWriteResult {
         var path = "/me/player/repeat?state=\(mode.spotifyRepeatState)"
         if let trimmedDeviceID = deviceID?.trimmingCharacters(in: .whitespacesAndNewlines),
            !trimmedDeviceID.isEmpty,
@@ -185,7 +193,11 @@ final class SpotifyLibraryAPI {
             path += "&device_id=\(encodedDeviceID)"
         }
 
-        guard let result = await requestResponse(method: "PUT", path: path) else {
+        guard let result = await requestResponse(
+            method: "PUT",
+            path: path,
+            expectedSessionGeneration: expectedSessionGeneration
+        ) else {
             return .unavailable
         }
 

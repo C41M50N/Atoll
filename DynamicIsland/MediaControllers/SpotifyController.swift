@@ -71,6 +71,9 @@ class SpotifyController: MediaControllerProtocol {
     private var repeatSyncTask: Task<SpotifyPlaybackReadResult?, Never>?
     private var repeatSyncToken: UInt64 = 0
     private var isRepeatSyncInFlight: Bool = false
+    /// Track URI and session generation captured when the currently in-flight
+    /// `repeatSyncTask` started, so preflight only reuses it when both still match.
+    private var inFlightSyncContext: (trackURI: String?, sessionGeneration: UInt64)?
     /// Retains a startup/background `GET /me/player` result that completed
     /// while a write was waiting in its debounce window, labeled with the track
     /// URI and session generation active when the GET started.
@@ -202,6 +205,7 @@ class SpotifyController: MediaControllerProtocol {
             repeatSyncTask?.cancel()
             repeatSyncTask = nil
             isRepeatSyncInFlight = false
+            inFlightSyncContext = nil
             confirmedRepeatHold = nil
             lastConfirmedRepeatHoldUntil = .distantPast
             hasResolvedWebAPIRepeatForCurrentRun = true
@@ -346,11 +350,16 @@ class SpotifyController: MediaControllerProtocol {
             switch preflight {
             case .proceed:
                 break
+            case .retryPreflight:
+                continue
             case .fallbackAppleScript(let command):
                 await executeAndRefresh(command)
                 return
-            case .reconcileUnavailable:
-                await reconcileAfterUnavailableWrite()
+            case .reconcileUnavailable(let repeatGeneration, let sessionGeneration):
+                await reconcileAfterUnavailableWrite(
+                    repeatGeneration: repeatGeneration,
+                    sessionGeneration: sessionGeneration
+                )
                 return
             case .stop:
                 return
@@ -358,6 +367,7 @@ class SpotifyController: MediaControllerProtocol {
 
             enum ClaimResult {
                 case dispatch(controller: any SpotifyRepeatControlling, target: RepeatMode, deviceID: String?, sessionGeneration: UInt64)
+                case retryPreflight
                 case fallbackAppleScript(String)
                 case stop
             }
@@ -404,6 +414,16 @@ class SpotifyController: MediaControllerProtocol {
                     return .fallbackAppleScript(command)
                 }
 
+                // Enforce concrete, same-session desktop verification right at
+                // claim time as well, so a track/session change between
+                // preflight and claim can never dispatch without a device_id.
+                if let displayedTrack = self.currentDisplayedTrackURI,
+                   (self.verifiedSessionTrackURI != displayedTrack
+                    || self.verifiedDeviceID == nil
+                    || self.verifiedSessionGeneration != currentSession) {
+                    return .retryPreflight
+                }
+
                 self.desiredRepeatTarget = nil
                 self.desiredRepeatSessionGeneration = nil
                 self.inFlightRepeatTarget = target
@@ -419,6 +439,8 @@ class SpotifyController: MediaControllerProtocol {
             switch claim {
             case .dispatch(let controller, let target, let deviceID, let sessionGeneration):
                 step = (controller, target, deviceID, sessionGeneration)
+            case .retryPreflight:
+                continue
             case .fallbackAppleScript(let command):
                 await executeAndRefresh(command)
                 return
@@ -426,13 +448,17 @@ class SpotifyController: MediaControllerProtocol {
                 return
             }
 
-            let result = await step.controller.setRepeatMode(step.target, deviceID: step.deviceID)
+            let result = await step.controller.setRepeatMode(
+                step.target,
+                deviceID: step.deviceID,
+                expectedSessionGeneration: step.sessionGeneration
+            )
 
             enum PostWriteAction {
                 case continueLoop
                 case finish
                 case fallbackAppleScript(String)
-                case reconcileUnavailable
+                case reconcileUnavailable(repeatGeneration: UInt64, sessionGeneration: UInt64)
             }
 
             let action: PostWriteAction = await MainActor.run {
@@ -508,11 +534,13 @@ class SpotifyController: MediaControllerProtocol {
                     if hasQueuedFollowUp {
                         return .continueLoop
                     }
+                    // Capture request & session generations atomically BEFORE
+                    // releasing `repeatWriteWorkerTask`, so any newer click
+                    // arriving immediately afterward supersedes reconciliation.
+                    let capturedRepeatGeneration = self.repeatRequestGeneration
+                    let capturedSessionGeneration = step.sessionGeneration
                     self.pendingProvisionalClickCount = 0
                     self.repeatWriteWorkerTask = nil
-                    // Preserve any still-valid hold window for the previously
-                    // confirmed mode so a stale AppleScript sample cannot undo
-                    // the rollback during reconciliation.
                     let now = Date()
                     if now < self.lastConfirmedRepeatHoldUntil {
                         self.confirmedRepeatHold = ConfirmedRepeatHold(
@@ -525,7 +553,10 @@ class SpotifyController: MediaControllerProtocol {
                     var reverted = self.playbackState
                     reverted.repeatMode = self.lastConfirmedRepeatMode
                     self.playbackState = reverted
-                    return .reconcileUnavailable
+                    return .reconcileUnavailable(
+                        repeatGeneration: capturedRepeatGeneration,
+                        sessionGeneration: capturedSessionGeneration
+                    )
                 }
             }
 
@@ -537,8 +568,11 @@ class SpotifyController: MediaControllerProtocol {
             case .fallbackAppleScript(let command):
                 await executeAndRefresh(command)
                 return
-            case .reconcileUnavailable:
-                await reconcileAfterUnavailableWrite()
+            case .reconcileUnavailable(let repeatGeneration, let sessionGeneration):
+                await reconcileAfterUnavailableWrite(
+                    repeatGeneration: repeatGeneration,
+                    sessionGeneration: sessionGeneration
+                )
                 return
             }
         }
@@ -547,17 +581,29 @@ class SpotifyController: MediaControllerProtocol {
     /// Reconciles after an ambiguous transport failure without letting a stale
     /// AppleScript snapshot or a delayed reconciliation GET overwrite a newer
     /// confirmed repeat mode.
-    private func reconcileAfterUnavailableWrite() async {
-        let context: (controller: (any SpotifyRepeatControlling)?, repeatGeneration: UInt64, sessionGeneration: UInt64) = await MainActor.run {
+    private func reconcileAfterUnavailableWrite(
+        repeatGeneration: UInt64,
+        sessionGeneration: UInt64
+    ) async {
+        let controller: (any SpotifyRepeatControlling)? = await MainActor.run {
+            guard self.repeatRequestGeneration == repeatGeneration,
+                  self.desiredRepeatTarget == nil,
+                  self.inFlightRepeatTarget == nil
+            else { return nil }
             let candidate = self.repeatControllerProvider()
-            let eligible: (any SpotifyRepeatControlling)? = candidate.canUsePlaybackAPI ? candidate : nil
-            return (eligible, self.repeatRequestGeneration, candidate.currentSessionGeneration)
+            guard candidate.canUsePlaybackAPI,
+                  candidate.currentSessionGeneration == sessionGeneration
+            else { return nil }
+            return candidate
         }
 
-        if let controller = context.controller, case .snapshot(let snapshot) = await controller.playbackState() {
+        if let controller,
+           case .snapshot(let snapshot) = await controller.playbackState(
+               expectedSessionGeneration: sessionGeneration
+           ) {
             await MainActor.run {
-                guard self.repeatRequestGeneration == context.repeatGeneration,
-                      controller.currentSessionGeneration == context.sessionGeneration,
+                guard self.repeatRequestGeneration == repeatGeneration,
+                      controller.currentSessionGeneration == sessionGeneration,
                       self.desiredRepeatTarget == nil,
                       self.inFlightRepeatTarget == nil
                 else { return }
@@ -566,7 +612,7 @@ class SpotifyController: MediaControllerProtocol {
                 if !snapshot.isDeviceRestricted, let deviceID = snapshot.deviceID, !deviceID.isEmpty {
                     self.verifiedSessionTrackURI = self.currentDisplayedTrackURI
                     self.verifiedDeviceID = deviceID
-                    self.verifiedSessionGeneration = context.sessionGeneration
+                    self.verifiedSessionGeneration = sessionGeneration
                 } else {
                     self.verifiedSessionTrackURI = nil
                     self.verifiedDeviceID = nil
@@ -606,7 +652,7 @@ class SpotifyController: MediaControllerProtocol {
         // AppleScript only when no confirmed hold window is protecting the
         // reverted mode and no newer click arrived.
         let shouldRefreshAppleScript = await MainActor.run {
-            guard self.repeatRequestGeneration == context.repeatGeneration,
+            guard self.repeatRequestGeneration == repeatGeneration,
                   self.desiredRepeatTarget == nil,
                   self.inFlightRepeatTarget == nil
             else { return false }
@@ -622,8 +668,9 @@ class SpotifyController: MediaControllerProtocol {
 
     private enum PreWriteResolution {
         case proceed
+        case retryPreflight
         case fallbackAppleScript(String)
-        case reconcileUnavailable
+        case reconcileUnavailable(repeatGeneration: UInt64, sessionGeneration: UInt64)
         case stop
     }
 
@@ -682,13 +729,24 @@ class SpotifyController: MediaControllerProtocol {
             }
             self.bufferedSyncResultForWrite = nil
 
+            let matchingInFlightSync: Task<SpotifyPlaybackReadResult?, Never>?
+            if buffered == nil,
+               self.isRepeatSyncInFlight,
+               let ctx = self.inFlightSyncContext,
+               ctx.trackURI == self.currentDisplayedTrackURI,
+               ctx.sessionGeneration == currentSession {
+                matchingInFlightSync = self.repeatSyncTask
+            } else {
+                matchingInFlightSync = nil
+            }
+
             return (
                 true,
                 desired,
                 currentSession,
                 controller,
                 buffered,
-                buffered == nil && self.isRepeatSyncInFlight ? self.repeatSyncTask : nil
+                matchingInFlightSync
             )
         }
 
@@ -702,22 +760,25 @@ class SpotifyController: MediaControllerProtocol {
         } else if let existingSync = check.inFlightSync, let existingResult = await existingSync.value {
             readResult = existingResult
         } else {
-            readResult = await check.controller.playbackState()
+            readResult = await check.controller.playbackState(expectedSessionGeneration: expectedSession)
         }
 
         return await MainActor.run {
             guard check.controller.currentSessionGeneration == expectedSession else {
+                // If a fresh click was queued under the replacement session,
+                // clear any stale verification and restart preflight for the
+                // new session rather than proceeding unverified.
+                self.verifiedSessionTrackURI = nil
+                self.verifiedDeviceID = nil
+                self.verifiedSessionGeneration = nil
                 if let queuedSession = self.desiredRepeatSessionGeneration,
                    queuedSession == check.controller.currentSessionGeneration,
                    self.desiredRepeatTarget != nil {
-                    return .proceed
+                    return .retryPreflight
                 }
                 self.desiredRepeatTarget = nil
                 self.desiredRepeatSessionGeneration = nil
                 self.pendingProvisionalClickCount = 0
-                self.verifiedSessionTrackURI = nil
-                self.verifiedDeviceID = nil
-                self.verifiedSessionGeneration = nil
                 self.repeatWriteWorkerTask = nil
                 let fallbackMode: RepeatMode = (self.lastObservedAppleScriptRepeating ?? false) ? .all : .off
                 self.lastConfirmedRepeatMode = fallbackMode
@@ -787,6 +848,7 @@ class SpotifyController: MediaControllerProtocol {
                 return .fallbackAppleScript(command)
 
             case .unavailable:
+                let capturedRepeatGeneration = self.repeatRequestGeneration
                 self.desiredRepeatTarget = nil
                 self.desiredRepeatSessionGeneration = nil
                 self.pendingProvisionalClickCount = 0
@@ -803,7 +865,10 @@ class SpotifyController: MediaControllerProtocol {
                 var reverted = self.playbackState
                 reverted.repeatMode = self.lastConfirmedRepeatMode
                 self.playbackState = reverted
-                return .reconcileUnavailable
+                return .reconcileUnavailable(
+                    repeatGeneration: capturedRepeatGeneration,
+                    sessionGeneration: expectedSession
+                )
             }
         }
     }
@@ -997,6 +1062,7 @@ class SpotifyController: MediaControllerProtocol {
                     self.repeatSyncTask?.cancel()
                     self.repeatSyncTask = nil
                     self.isRepeatSyncInFlight = false
+                    self.inFlightSyncContext = nil
                 }
             } else if flippedOn && !hasActiveWrite && self.confirmedRepeatHold == nil {
                 self.hasResolvedWebAPIRepeatForCurrentRun = false
@@ -1222,6 +1288,7 @@ class SpotifyController: MediaControllerProtocol {
                         if self.repeatSyncToken == syncToken {
                             self.repeatSyncTask = nil
                             self.isRepeatSyncInFlight = false
+                            self.inFlightSyncContext = nil
                         }
                     }
                     return nil
@@ -1232,6 +1299,7 @@ class SpotifyController: MediaControllerProtocol {
                     if self.repeatSyncToken == syncToken {
                         self.repeatSyncTask = nil
                         self.isRepeatSyncInFlight = false
+                        self.inFlightSyncContext = nil
                     }
                 }
                 return nil
@@ -1248,20 +1316,26 @@ class SpotifyController: MediaControllerProtocol {
                     if self.repeatSyncToken == syncToken {
                         self.repeatSyncTask = nil
                         self.isRepeatSyncInFlight = false
+                        self.inFlightSyncContext = nil
                     }
                     return (false, nil, 0)
                 }
+                let sessionAtStart = controller.currentSessionGeneration
                 self.isRepeatSyncInFlight = true
+                self.inFlightSyncContext = (self.currentDisplayedTrackURI, sessionAtStart)
                 self.lastRepeatSyncDate = Date()
-                return (true, self.currentDisplayedTrackURI, controller.currentSessionGeneration)
+                return (true, self.currentDisplayedTrackURI, sessionAtStart)
             }
             guard startContext.proceed else { return nil }
 
-            let result = await controller.playbackState()
+            let result = await controller.playbackState(
+                expectedSessionGeneration: startContext.sessionGenerationAtStart
+            )
 
             await MainActor.run {
                 if self.repeatSyncToken == syncToken {
                     self.isRepeatSyncInFlight = false
+                    self.inFlightSyncContext = nil
                     self.repeatSyncTask = nil
                 }
                 self.lastRepeatSyncDate = Date()

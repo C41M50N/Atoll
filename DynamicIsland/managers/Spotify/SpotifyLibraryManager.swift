@@ -26,8 +26,18 @@ import Security
 protocol SpotifyRepeatControlling: AnyObject {
     var currentSessionGeneration: UInt64 { get }
     var canUsePlaybackAPI: Bool { get }
-    func playbackState() async -> SpotifyPlaybackReadResult
-    func setRepeatMode(_ mode: RepeatMode, deviceID: String?) async -> SpotifyPlaybackWriteResult
+    func playbackState(expectedSessionGeneration: UInt64?) async -> SpotifyPlaybackReadResult
+    func setRepeatMode(_ mode: RepeatMode, deviceID: String?, expectedSessionGeneration: UInt64?) async -> SpotifyPlaybackWriteResult
+}
+
+extension SpotifyRepeatControlling {
+    func playbackState() async -> SpotifyPlaybackReadResult {
+        await playbackState(expectedSessionGeneration: nil)
+    }
+
+    func setRepeatMode(_ mode: RepeatMode, deviceID: String? = nil) async -> SpotifyPlaybackWriteResult {
+        await setRepeatMode(mode, deviceID: deviceID, expectedSessionGeneration: nil)
+    }
 }
 
 /// Official Spotify Web API access via OAuth 2.0 PKCE, scoped to the user's
@@ -170,12 +180,15 @@ final class SpotifyLibraryManager: ObservableObject, SpotifyRepeatControlling {
         isAuthenticated && !needsReconnectForPlaybackScopes
     }
 
-    func playbackState() async -> SpotifyPlaybackReadResult {
+    func playbackState(expectedSessionGeneration: UInt64? = nil) async -> SpotifyPlaybackReadResult {
+        let generation = expectedSessionGeneration ?? oauth.sessionGeneration
+        guard oauth.sessionGeneration == generation else {
+            return .unavailable
+        }
         guard canUsePlaybackAPI else {
             return isAuthenticated ? .insufficientScope : .unavailable
         }
-        let generation = oauth.sessionGeneration
-        let result = await api.playbackState()
+        let result = await api.playbackState(expectedSessionGeneration: generation)
         guard oauth.sessionGeneration == generation else {
             return .unavailable
         }
@@ -185,12 +198,23 @@ final class SpotifyLibraryManager: ObservableObject, SpotifyRepeatControlling {
         return result
     }
 
-    func setRepeatMode(_ mode: RepeatMode, deviceID: String? = nil) async -> SpotifyPlaybackWriteResult {
+    func setRepeatMode(
+        _ mode: RepeatMode,
+        deviceID: String? = nil,
+        expectedSessionGeneration: UInt64? = nil
+    ) async -> SpotifyPlaybackWriteResult {
+        let generation = expectedSessionGeneration ?? oauth.sessionGeneration
+        guard oauth.sessionGeneration == generation else {
+            return .unavailable
+        }
         guard canUsePlaybackAPI else {
             return isAuthenticated ? .insufficientScope : .unavailable
         }
-        let generation = oauth.sessionGeneration
-        let result = await api.setRepeatMode(mode, deviceID: deviceID)
+        let result = await api.setRepeatMode(
+            mode,
+            deviceID: deviceID,
+            expectedSessionGeneration: generation
+        )
         guard oauth.sessionGeneration == generation else {
             return .unavailable
         }

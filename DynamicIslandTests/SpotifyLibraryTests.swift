@@ -662,6 +662,7 @@ final class SpotifyLibraryTests: XCTestCase {
         var defaultWriteResult: SpotifyPlaybackWriteResult = .succeeded
         var readCount = 0
         var writtenCalls: [(mode: RepeatMode, deviceID: String?)] = []
+        var writtenSessionGenerations: [UInt64?] = []
         var writtenModes: [RepeatMode] { writtenCalls.map(\.mode) }
         var readHandler: (() async -> SpotifyPlaybackReadResult)?
         var writeHandler: ((RepeatMode, String?) async -> SpotifyPlaybackWriteResult)?
@@ -670,7 +671,10 @@ final class SpotifyLibraryTests: XCTestCase {
             self.canUsePlaybackAPI = canUsePlaybackAPI
         }
 
-        func playbackState() async -> SpotifyPlaybackReadResult {
+        func playbackState(expectedSessionGeneration: UInt64?) async -> SpotifyPlaybackReadResult {
+            if let expectedSessionGeneration, expectedSessionGeneration != currentSessionGeneration {
+                return .unavailable
+            }
             readCount += 1
             if let readHandler {
                 return await readHandler()
@@ -678,8 +682,16 @@ final class SpotifyLibraryTests: XCTestCase {
             return readResult
         }
 
-        func setRepeatMode(_ mode: RepeatMode, deviceID: String?) async -> SpotifyPlaybackWriteResult {
+        func setRepeatMode(
+            _ mode: RepeatMode,
+            deviceID: String?,
+            expectedSessionGeneration: UInt64?
+        ) async -> SpotifyPlaybackWriteResult {
+            if let expectedSessionGeneration, expectedSessionGeneration != currentSessionGeneration {
+                return .unavailable
+            }
             writtenCalls.append((mode, deviceID))
+            writtenSessionGenerations.append(expectedSessionGeneration)
             if let writeHandler {
                 return await writeHandler(mode, deviceID)
             }
@@ -2051,5 +2063,153 @@ final class SpotifyLibraryTests: XCTestCase {
         let saved = await gatedRequest.value
         XCTAssertNil(saved)
         XCTAssertEqual(http.requests.count, 1, "Backoff set during token lookup must block HTTP dispatch")
+    }
+
+    func testManagerRejectsStaleExpectedSessionGenerationBeforeDispatch() async {
+        Defaults[.spotifyLibraryClientID] = "test-client-id"
+        Defaults[.spotifyLibraryTokenExpiration] = Date().timeIntervalSince1970 + 3600
+        Defaults[.spotifyLibraryGrantedScopes] = SpotifyOAuthService.scopes
+        let store = FakeTokenStore()
+        store.storage[.accessToken] = "account-b-access"
+        store.storage[.refreshToken] = "account-b-refresh"
+
+        let http = FakeHTTPClient()
+        http.responses = [(Data(), response(204))]
+        let manager = SpotifyLibraryManager(
+            tokenStore: store,
+            httpClient: http,
+            authSession: NoopAuthSession()
+        )
+        let staleGeneration = manager.currentSessionGeneration + 99
+
+        let writeResult = await manager.setRepeatMode(
+            .one,
+            deviceID: "device-a",
+            expectedSessionGeneration: staleGeneration
+        )
+        let readResult = await manager.playbackState(expectedSessionGeneration: staleGeneration)
+
+        XCTAssertEqual(writeResult, .unavailable)
+        XCTAssertEqual(readResult, .unavailable)
+        XCTAssertTrue(http.requests.isEmpty, "Mismatched expectedSessionGeneration must be rejected before dispatch")
+    }
+
+    func testFreshClickUnderAccountBDuringAccountAPreflightRestartsPreflightForDeviceID() async {
+        let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
+        repeatController.currentSessionGeneration = 1
+        var readCall = 0
+        var firstReadStarted: CheckedContinuation<Void, Never>?
+        var releaseFirstRead: CheckedContinuation<SpotifyPlaybackReadResult, Never>?
+
+        repeatController.readHandler = {
+            readCall += 1
+            if readCall == 1 {
+                firstReadStarted?.resume()
+                firstReadStarted = nil
+                return await withCheckedContinuation { continuation in
+                    releaseFirstRead = continuation
+                }
+            }
+            return .snapshot(SpotifyPlaybackSnapshot(
+                repeatMode: .off,
+                trackURI: FakeSpotifyRepeatController.defaultTrackURI,
+                deviceID: "device-B"
+            ))
+        }
+
+        let controller = SpotifyController(
+            commandUpdateDelay: .zero,
+            repeatCommandDebounceDelay: .zero,
+            repeatStateSyncInterval: 0,
+            startsObservers: false,
+            commandExecutor: { _ in },
+            playbackInfoFetcher: { [self] in
+                self.makeAppleScriptDescriptor(isRepeating: false)
+            },
+            repeatController: repeatController
+        )
+
+        await controller.updatePlaybackInfo()
+
+        let started = Task {
+            await withCheckedContinuation { continuation in
+                firstReadStarted = continuation
+            }
+        }
+        // Account A starts preflight GET.
+        let clickA = Task { await controller.toggleRepeat() }
+        await started.value
+
+        // Switch to account B and queue a fresh click under B while A's preflight GET is pending.
+        repeatController.currentSessionGeneration = 2
+        let clickB = Task { await controller.toggleRepeat() }
+        try? await Task.sleep(for: .milliseconds(15))
+
+        // Release A's preflight GET; worker must restart preflight for B and pass B's device_id!
+        releaseFirstRead?.resume(returning: .unavailable)
+        await clickA.value
+        await clickB.value
+
+        XCTAssertEqual(repeatController.readCount, 2, "Must restart preflight for account B")
+        XCTAssertEqual(repeatController.writtenCalls.count, 1)
+        XCTAssertEqual(repeatController.writtenCalls.first?.deviceID, "device-B")
+        XCTAssertEqual(repeatController.writtenSessionGenerations.first, 2)
+    }
+
+    func testStillRunningGetForTrackAIsNotReusedWhenTrackBClickOutlastsDebounce() async {
+        let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
+        var currentTrackURI = "spotify:track:1111111111111111111111"
+        var readCall = 0
+        var trackAReadStarted: CheckedContinuation<Void, Never>?
+        var releaseTrackARead: CheckedContinuation<SpotifyPlaybackReadResult, Never>?
+
+        repeatController.readHandler = {
+            readCall += 1
+            if readCall == 1 {
+                trackAReadStarted?.resume()
+                trackAReadStarted = nil
+                return await withCheckedContinuation { continuation in
+                    releaseTrackARead = continuation
+                }
+            }
+            return .snapshot(SpotifyPlaybackSnapshot(
+                repeatMode: .all,
+                trackURI: "spotify:track:2222222222222222222222",
+                deviceID: "device-B"
+            ))
+        }
+
+        let controller = SpotifyController(
+            commandUpdateDelay: .zero,
+            repeatCommandDebounceDelay: .zero,
+            repeatStateSyncInterval: 0,
+            startsObservers: false,
+            commandExecutor: { _ in },
+            playbackInfoFetcher: { [self] in
+                self.makeAppleScriptDescriptor(isRepeating: true, trackURI: currentTrackURI)
+            },
+            repeatController: repeatController
+        )
+
+        let started = Task {
+            await withCheckedContinuation { continuation in
+                trackAReadStarted = continuation
+            }
+        }
+        // Start GET for track A (stays running past B's debounce).
+        await controller.updatePlaybackInfo()
+        await started.value
+
+        // Switch desktop to track B and click Repeat while track A's GET is STILL in flight.
+        currentTrackURI = "spotify:track:2222222222222222222222"
+        await controller.updatePlaybackInfo()
+        await controller.toggleRepeat()
+
+        // Track B's click must have issued its own GET for track B without waiting for/reusing A's GET!
+        XCTAssertEqual(repeatController.readCount, 2)
+        XCTAssertEqual(repeatController.writtenCalls.first?.deviceID, "device-B")
+
+        // Cleanly release track A's lingering continuation.
+        releaseTrackARead?.resume(returning: .unavailable)
     }
 }
