@@ -280,16 +280,30 @@ final class SpotifyLibraryAPI {
     }
 
     /// 401 and 429 carry separate retry budgets so a 401 -> 429 -> 401 sequence
-    /// cannot loop.
+    /// cannot loop. Every request and its retries are bound to the originating
+    /// session generation so a 401/429 from a disconnected account can never be
+    /// retried under a replacement account.
     private func requestResponse(
         method: String,
         path: String,
         allowUnauthorizedRetry: Bool = true,
-        allowRateLimitRetry: Bool = true
+        allowRateLimitRetry: Bool = true,
+        expectedSessionGeneration: UInt64? = nil,
+        scheduledRetryDeadline: Date? = nil
     ) async -> (data: Data, response: HTTPURLResponse)? {
-        guard nowProvider() >= rateLimitBackoffUntil else { return nil }
+        if let scheduledRetryDeadline {
+            // A retry that just finished sleeping its own Retry-After window
+            // may proceed unless a later 429 pushed the shared backoff further.
+            guard rateLimitBackoffUntil <= scheduledRetryDeadline else { return nil }
+        } else {
+            guard nowProvider() >= rateLimitBackoffUntil else { return nil }
+        }
+
+        let sessionGeneration = expectedSessionGeneration ?? tokenProvider.currentSessionGeneration
+        guard tokenProvider.currentSessionGeneration == sessionGeneration else { return nil }
 
         guard let accessToken = await tokenProvider.validAccessToken(forceRefresh: false),
+              tokenProvider.currentSessionGeneration == sessionGeneration,
               let url = URL(string: "\(Self.baseURL)\(path)")
         else { return nil }
 
@@ -300,19 +314,27 @@ final class SpotifyLibraryAPI {
 
         do {
             let (data, httpResponse) = try await httpClient.data(for: request)
+            guard tokenProvider.currentSessionGeneration == sessionGeneration else { return nil }
 
             if httpResponse.statusCode == 401, allowUnauthorizedRetry {
                 _ = await tokenProvider.validAccessToken(forceRefresh: true)
+                guard tokenProvider.currentSessionGeneration == sessionGeneration else { return nil }
                 return await self.requestResponse(
                     method: method,
                     path: path,
                     allowUnauthorizedRetry: false,
-                    allowRateLimitRetry: allowRateLimitRetry
+                    allowRateLimitRetry: allowRateLimitRetry,
+                    expectedSessionGeneration: sessionGeneration
                 )
             }
 
             if httpResponse.statusCode == 429 {
                 let rawDelay = Self.rawRetryDelay(from: httpResponse)
+                let deadline = nowProvider().addingTimeInterval(rawDelay)
+                if deadline > rateLimitBackoffUntil {
+                    rateLimitBackoffUntil = deadline
+                }
+
                 if allowRateLimitRetry, rawDelay <= Self.maxRetryAfter {
                     do {
                         try await Task.sleep(nanoseconds: UInt64(rawDelay * 1_000_000_000))
@@ -320,18 +342,17 @@ final class SpotifyLibraryAPI {
                         // Cancelled: the user already skipped past this track.
                         return nil
                     }
+                    guard tokenProvider.currentSessionGeneration == sessionGeneration else { return nil }
                     return await self.requestResponse(
                         method: method,
                         path: path,
                         allowUnauthorizedRetry: allowUnauthorizedRetry,
-                        allowRateLimitRetry: false
+                        allowRateLimitRetry: false,
+                        expectedSessionGeneration: sessionGeneration,
+                        scheduledRetryDeadline: deadline
                     )
                 }
 
-                let deadline = nowProvider().addingTimeInterval(rawDelay)
-                if deadline > rateLimitBackoffUntil {
-                    rateLimitBackoffUntil = deadline
-                }
                 return nil
             }
 
