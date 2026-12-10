@@ -26,6 +26,15 @@ enum RepeatMode: Int, Codable {
     case off = 1
     case one = 2
     case all = 3
+
+    /// Standard 3-state repeat cycle order used across Atoll's media sources.
+    var nextMode: RepeatMode {
+        switch self {
+        case .off: return .all
+        case .all: return .one
+        case .one: return .off
+        }
+    }
 }
 
 struct PlaybackState {

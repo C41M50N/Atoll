@@ -945,6 +945,20 @@ class MusicManager: ObservableObject {
         self.updateIdleState(state: state)
     }
 
+    @MainActor
+    private func applyRepeatMode(_ mode: RepeatMode, animation: Animation? = .smooth(duration: 0.18)) {
+        guard self.repeatMode != mode else { return }
+        if let animation {
+            var transaction = Transaction()
+            transaction.animation = animation
+            withTransaction(transaction) {
+                self.repeatMode = mode
+            }
+        } else {
+            self.repeatMode = mode
+        }
+    }
+
     // MARK: - Update Methods
     @MainActor
     // swiftlint:disable:next cyclomatic_complexity function_body_length
@@ -1121,7 +1135,7 @@ class MusicManager: ObservableObject {
         }
 
         if repeatModeChanged && !sourceOwnsPlaybackModes {
-            self.repeatMode = state.repeatMode
+            self.applyRepeatMode(state.repeatMode)
         }
         
         updateLiveStreamState(with: state)
@@ -1177,7 +1191,7 @@ class MusicManager: ObservableObject {
             await MainActor.run {
                 guard let self else { return }
                 if let shuffled, self.isShuffled != shuffled { self.isShuffled = shuffled }
-                if let mode, self.repeatMode != mode { self.repeatMode = mode }
+                if let mode { self.applyRepeatMode(mode) }
             }
         }
     }

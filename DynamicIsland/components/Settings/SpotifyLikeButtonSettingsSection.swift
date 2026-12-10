@@ -26,7 +26,7 @@ struct SpotifyLikeButtonSettingsSection: View {
     var body: some View {
         Section {
             VStack(alignment: .leading, spacing: 8) {
-                Text("The like button needs its own Spotify app registration (the Canvas cookie session cannot modify your library). Create a free app at developer.spotify.com, add the redirect URI below, then paste the app's Client ID here.")
+                Text("Liked Songs and Repeat 1 need your own Spotify app registration (the Canvas cookie session cannot access the official Web API). Create a free app at developer.spotify.com, add the redirect URI below, then paste the app's Client ID here.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -46,7 +46,7 @@ struct SpotifyLikeButtonSettingsSection: View {
 
             HStack(spacing: 10) {
                 Circle()
-                    .fill(libraryManager.isAuthenticated ? Color.green : Color.secondary)
+                    .fill(statusIndicatorColor)
                     .frame(width: 8, height: 8)
 
                 Text(statusText)
@@ -60,7 +60,7 @@ struct SpotifyLikeButtonSettingsSection: View {
             }
 
             HStack {
-                Button(libraryManager.isAuthorizing ? "Connecting..." : "Connect Spotify Account") {
+                Button(connectButtonTitle) {
                     libraryManager.connect()
                 }
                 .disabled(clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || libraryManager.isAuthorizing)
@@ -74,19 +74,39 @@ struct SpotifyLikeButtonSettingsSection: View {
                     .font(.caption)
             }
         } header: {
-            Text("Spotify Like Button")
+            Text("Spotify Web API")
         } footer: {
-            Text("Uses Spotify's official Web API (OAuth) with access limited to reading and changing your Liked Songs. Add the 'Like Song' control to a media slot to show the button.")
+            Text("Uses Spotify's official Web API (OAuth) for Liked Songs and Repeat 1. Changing repeat mode via the Web API requires Spotify Premium; when not connected, repeat falls back to Spotify's on/off AppleScript toggle.")
                 .foregroundStyle(.secondary)
                 .font(.caption)
         }
+    }
+
+    private var statusIndicatorColor: Color {
+        if libraryManager.isAuthenticated {
+            return libraryManager.needsReconnectForPlaybackScopes ? .orange : .green
+        }
+        return .secondary
+    }
+
+    private var connectButtonTitle: String {
+        if libraryManager.isAuthorizing {
+            return String(localized: "Connecting...")
+        }
+        if libraryManager.isAuthenticated && libraryManager.needsReconnectForPlaybackScopes {
+            return String(localized: "Reconnect Spotify Account")
+        }
+        return String(localized: "Connect Spotify Account")
     }
 
     /// Derived from the view's own client ID binding rather than the manager's
     /// copy, so the line updates while the user is still typing.
     private var statusText: String {
         if libraryManager.isAuthenticated {
-            return String(localized: "Connected — like button ready.")
+            if libraryManager.needsReconnectForPlaybackScopes {
+                return String(localized: "Connected — reconnect to grant playback permissions for Repeat 1.")
+            }
+            return String(localized: "Connected — like button and Repeat 1 ready.")
         }
         if clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return String(localized: "Not connected.")

@@ -33,11 +33,20 @@ protocol SpotifyTokenProviding: AnyObject {
 @MainActor
 final class SpotifyOAuthService: SpotifyTokenProviding {
     static let redirectURI = "atoll-spotify://oauth-callback"
+    static let scopes = "user-library-read user-library-modify user-read-playback-state user-modify-playback-state"
+    static let requiredPlaybackScopes: Set<String> = [
+        "user-read-playback-state",
+        "user-modify-playback-state"
+    ]
 
     private static let callbackScheme = "atoll-spotify"
-    private static let scopes = "user-library-read user-library-modify"
     private static let authorizeURL = URL(string: "https://accounts.spotify.com/authorize")!
     private static let tokenURL = URL(string: "https://accounts.spotify.com/api/token")!
+
+    static func hasPlaybackScopes(in scopeString: String) -> Bool {
+        let granted = Set(scopeString.split(whereSeparator: \.isWhitespace).map(String.init))
+        return requiredPlaybackScopes.isSubset(of: granted)
+    }
 
     /// Treat a token as expired this many seconds early, so a request sent just
     /// under the wire cannot arrive at Spotify after the real expiry.
@@ -114,6 +123,7 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
         tokenStore.delete(.accessToken)
         tokenStore.delete(.refreshToken)
         Defaults[.spotifyLibraryTokenExpiration] = 0
+        Defaults[.spotifyLibraryGrantedScopes] = ""
     }
 
     // MARK: - Tokens
@@ -171,11 +181,13 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
         let accessToken: String
         let refreshToken: String?
         let expiresIn: Double
+        let scope: String?
 
         enum CodingKeys: String, CodingKey {
             case accessToken = "access_token"
             case refreshToken = "refresh_token"
             case expiresIn = "expires_in"
+            case scope
         }
     }
 
@@ -207,6 +219,12 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
         tokenStore.write(token.accessToken, account: .accessToken)
         if let refreshToken = token.refreshToken, !refreshToken.isEmpty {
             tokenStore.write(refreshToken, account: .refreshToken)
+        }
+        if let grantedScope = token.scope?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !grantedScope.isEmpty {
+            Defaults[.spotifyLibraryGrantedScopes] = grantedScope
+        } else if grant == .authorizationCode {
+            Defaults[.spotifyLibraryGrantedScopes] = Self.scopes
         }
         Defaults[.spotifyLibraryTokenExpiration] = Date().timeIntervalSince1970 + token.expiresIn
         onTokenStateChange?()
