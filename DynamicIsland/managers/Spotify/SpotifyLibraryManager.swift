@@ -30,16 +30,6 @@ protocol SpotifyRepeatControlling: AnyObject {
     func setRepeatMode(_ mode: RepeatMode, deviceID: String?, expectedSessionGeneration: UInt64?) async -> SpotifyPlaybackWriteResult
 }
 
-extension SpotifyRepeatControlling {
-    func playbackState() async -> SpotifyPlaybackReadResult {
-        await playbackState(expectedSessionGeneration: nil)
-    }
-
-    func setRepeatMode(_ mode: RepeatMode, deviceID: String? = nil) async -> SpotifyPlaybackWriteResult {
-        await setRepeatMode(mode, deviceID: deviceID, expectedSessionGeneration: nil)
-    }
-}
-
 /// Official Spotify Web API access via OAuth 2.0 PKCE, scoped to the user's
 /// Liked Songs (`user-library-read` / `user-library-modify`) and playback
 /// repeat state (`user-read-playback-state` / `user-modify-playback-state`).
@@ -77,8 +67,7 @@ final class SpotifyLibraryManager: ObservableObject, SpotifyRepeatControlling {
     init(
         tokenStore: SpotifyTokenStoring = KeychainSpotifyTokenStore(),
         httpClient: SpotifyHTTPClient = URLSessionSpotifyHTTPClient(),
-        authSession: SpotifyAuthSessionPresenting? = nil,
-        nowProvider: @escaping () -> Date = Date.init
+        authSession: SpotifyAuthSessionPresenting? = nil
     ) {
         self.tokenStore = tokenStore
         self.oauth = SpotifyOAuthService(
@@ -86,11 +75,7 @@ final class SpotifyLibraryManager: ObservableObject, SpotifyRepeatControlling {
             httpClient: httpClient,
             authSession: authSession ?? WebAuthenticationSessionPresenter()
         )
-        self.api = SpotifyLibraryAPI(
-            tokenProvider: oauth,
-            httpClient: httpClient,
-            nowProvider: nowProvider
-        )
+        self.api = SpotifyLibraryAPI(tokenProvider: oauth, httpClient: httpClient)
 
         migrateLegacyTokensIfNeeded()
         oauth.onTokenStateChange = { [weak self] in self?.refreshAuthenticationState() }

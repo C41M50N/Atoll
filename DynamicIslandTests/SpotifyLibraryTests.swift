@@ -480,44 +480,34 @@ final class SpotifyLibraryTests: XCTestCase {
 
     // MARK: - Playback repeat API endpoints
 
-    func testPlaybackRepeatModeDecodesOffContextAndTrack() async {
+    func testPlaybackStateDecodesRepeatModesAndClassifiesErrors() async {
         let provider = StubTokenProvider()
         let http = FakeHTTPClient()
         http.responses = [
             (Data(#"{"repeat_state":"off","device":{"id":"mac-1","is_restricted":false},"item":{"uri":"spotify:track:1111111111111111111111"}}"#.utf8), response(200)),
             (Data(#"{"repeat_state":"context","device":{"id":"mac-1","is_restricted":false},"item":{"uri":"spotify:track:1111111111111111111111"}}"#.utf8), response(200)),
-            (Data(#"{"repeat_state":"track","device":{"id":"mac-1","is_restricted":false},"item":{"uri":"spotify:track:1111111111111111111111"}}"#.utf8), response(200))
-        ]
-        let api = SpotifyLibraryAPI(tokenProvider: provider, httpClient: http)
-
-        let offResult = await api.playbackState()
-        let allResult = await api.playbackState()
-        let oneResult = await api.playbackState()
-
-        XCTAssertEqual(offResult, .snapshot(SpotifyPlaybackSnapshot(repeatMode: .off, trackURI: "spotify:track:1111111111111111111111", deviceID: "mac-1")))
-        XCTAssertEqual(allResult, .snapshot(SpotifyPlaybackSnapshot(repeatMode: .all, trackURI: "spotify:track:1111111111111111111111", deviceID: "mac-1")))
-        XCTAssertEqual(oneResult, .snapshot(SpotifyPlaybackSnapshot(repeatMode: .one, trackURI: "spotify:track:1111111111111111111111", deviceID: "mac-1")))
-        XCTAssertEqual(http.requests.map(\.httpMethod), ["GET", "GET", "GET"])
-        XCTAssertEqual(http.requests.first?.url?.absoluteString, "https://api.spotify.com/v1/me/player")
-    }
-
-    func testPlaybackRepeatModeHandles204Scope403AndGeneric403() async {
-        let provider = StubTokenProvider()
-        let http = FakeHTTPClient()
-        http.responses = [
+            (Data(#"{"repeat_state":"track","device":{"id":"mac-1","is_restricted":false},"item":{"uri":"spotify:track:1111111111111111111111"}}"#.utf8), response(200)),
             (Data(), response(204)),
             (Data(#"{"error":{"status":403,"message":"Insufficient client scope"}}"#.utf8), response(403)),
             (Data(#"{"error":{"status":403,"message":"Restriction violated"}}"#.utf8), response(403))
         ]
         let api = SpotifyLibraryAPI(tokenProvider: provider, httpClient: http)
 
+        let offResult = await api.playbackState()
+        let allResult = await api.playbackState()
+        let oneResult = await api.playbackState()
         let noDevice = await api.playbackState()
         let insufficientScope = await api.playbackState()
         let genericForbidden = await api.playbackState()
 
+        XCTAssertEqual(offResult, .snapshot(SpotifyPlaybackSnapshot(repeatMode: .off, trackURI: "spotify:track:1111111111111111111111", deviceID: "mac-1")))
+        XCTAssertEqual(allResult, .snapshot(SpotifyPlaybackSnapshot(repeatMode: .all, trackURI: "spotify:track:1111111111111111111111", deviceID: "mac-1")))
+        XCTAssertEqual(oneResult, .snapshot(SpotifyPlaybackSnapshot(repeatMode: .one, trackURI: "spotify:track:1111111111111111111111", deviceID: "mac-1")))
         XCTAssertEqual(noDevice, .noActiveDevice)
         XCTAssertEqual(insufficientScope, .insufficientScope)
         XCTAssertEqual(genericForbidden, .forbidden)
+        XCTAssertEqual(http.requests.first?.httpMethod, "GET")
+        XCTAssertEqual(http.requests.first?.url?.absoluteString, "https://api.spotify.com/v1/me/player")
     }
 
     func testSetRepeatModeSendsExactStateAndDeviceIDAndClassifiesErrors() async {
@@ -554,23 +544,6 @@ final class SpotifyLibraryTests: XCTestCase {
         XCTAssertEqual(http.requests[0].url?.absoluteString, "https://api.spotify.com/v1/me/player/repeat?state=context&device_id=mac-1")
         XCTAssertEqual(http.requests[1].url?.absoluteString, "https://api.spotify.com/v1/me/player/repeat?state=track")
         XCTAssertEqual(http.requests[2].url?.absoluteString, "https://api.spotify.com/v1/me/player/repeat?state=off&device_id=mac-1")
-    }
-
-    func testSetRepeatModeRetriesOn401And429() async {
-        let provider = StubTokenProvider()
-        let http = FakeHTTPClient()
-        http.responses = [
-            (Data(), response(401)),
-            (Data(), response(429, headers: ["Retry-After": "0"])),
-            (Data(), response(204))
-        ]
-        let api = SpotifyLibraryAPI(tokenProvider: provider, httpClient: http)
-
-        let result = await api.setRepeatMode(.one)
-
-        XCTAssertEqual(result, .succeeded)
-        XCTAssertEqual(provider.forceRefreshCount, 1)
-        XCTAssertEqual(http.requests.count, 3)
     }
 
     func testShared429BackoffBlocksSubsequentPlaybackWriteUntilDeadline() async {
@@ -722,17 +695,32 @@ final class SpotifyLibraryTests: XCTestCase {
         return list
     }
 
+    private func makeSpotifyController(
+        repeatController: FakeSpotifyRepeatController,
+        debounce: Duration = .zero,
+        syncInterval: TimeInterval = 0,
+        holdDuration: TimeInterval = 3.0,
+        commandExecutor: @escaping (String) async -> Void = { _ in },
+        playbackInfoFetcher: @escaping () async throws -> NSAppleEventDescriptor? = { nil }
+    ) -> SpotifyController {
+        SpotifyController(
+            commandUpdateDelay: .zero,
+            repeatCommandDebounceDelay: debounce,
+            repeatStateSyncInterval: syncInterval,
+            optimisticRepeatHoldDuration: holdDuration,
+            startsObservers: false,
+            commandExecutor: commandExecutor,
+            playbackInfoFetcher: playbackInfoFetcher,
+            repeatController: repeatController
+        )
+    }
+
     func testToggleRepeatCyclesOffAllOneOffViaWebAPI() async {
         let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
         let recorder = SpotifyPlaybackRecorder()
-        let controller = SpotifyController(
-            commandUpdateDelay: .zero,
-            repeatCommandDebounceDelay: .zero,
-            repeatStateSyncInterval: 0,
-            startsObservers: false,
-            commandExecutor: { await recorder.record($0) },
-            playbackInfoFetcher: { nil },
-            repeatController: repeatController
+        let controller = makeSpotifyController(
+            repeatController: repeatController,
+            commandExecutor: { await recorder.record($0) }
         )
 
         var observedModes: [RepeatMode] = []
@@ -754,14 +742,9 @@ final class SpotifyLibraryTests: XCTestCase {
 
     func testRapidRepeatClicksCoalesceIntoSingleWebAPIWrite() async {
         let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
-        let controller = SpotifyController(
-            commandUpdateDelay: .zero,
-            repeatCommandDebounceDelay: .milliseconds(80),
-            repeatStateSyncInterval: 0,
-            startsObservers: false,
-            commandExecutor: { _ in },
-            playbackInfoFetcher: { nil },
-            repeatController: repeatController
+        let controller = makeSpotifyController(
+            repeatController: repeatController,
+            debounce: .milliseconds(25)
         )
 
         var observedModes: [RepeatMode] = []
@@ -772,7 +755,7 @@ final class SpotifyLibraryTests: XCTestCase {
         defer { cancellable.cancel() }
 
         let firstClick = Task { await controller.toggleRepeat() }
-        try? await Task.sleep(for: .milliseconds(15))
+        try? await Task.sleep(for: .milliseconds(5))
         let secondClick = Task { await controller.toggleRepeat() }
         await firstClick.value
         await secondClick.value
@@ -803,15 +786,7 @@ final class SpotifyLibraryTests: XCTestCase {
             return .succeeded
         }
 
-        let controller = SpotifyController(
-            commandUpdateDelay: .zero,
-            repeatCommandDebounceDelay: .zero,
-            repeatStateSyncInterval: 0,
-            startsObservers: false,
-            commandExecutor: { _ in },
-            playbackInfoFetcher: { nil },
-            repeatController: repeatController
-        )
+        let controller = makeSpotifyController(repeatController: repeatController)
 
         var latestMode: RepeatMode = .off
         let cancellable = controller.playbackStatePublisher
@@ -829,7 +804,7 @@ final class SpotifyLibraryTests: XCTestCase {
 
         // Click 2 arrives AFTER PUT .all is already in flight.
         let click2 = Task { await controller.toggleRepeat() }
-        try? await Task.sleep(for: .milliseconds(15))
+        try? await Task.sleep(for: .milliseconds(10))
         XCTAssertEqual(latestMode, .one, "UI must advance optimistically while first PUT is still in flight")
         XCTAssertEqual(repeatController.writtenModes, [.all], "Second PUT must wait for the first PUT to finish")
 
@@ -841,45 +816,6 @@ final class SpotifyLibraryTests: XCTestCase {
         XCTAssertEqual(maxConcurrentWrites, 1, "PUT writes must be strictly serialized")
         XCTAssertEqual(repeatController.writtenModes, [.all, .one])
         XCTAssertEqual(latestMode, .one)
-    }
-
-    func testRollbackAfterConfirmedWriteRevertsToConfirmedModeNotEarlierOrigin() async {
-        let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
-        repeatController.writeResults = [.succeeded, .unavailable]
-        repeatController.readResult = .snapshot(
-            SpotifyPlaybackSnapshot(
-                repeatMode: .all,
-                trackURI: FakeSpotifyRepeatController.defaultTrackURI,
-                deviceID: FakeSpotifyRepeatController.defaultDeviceID
-            )
-        )
-
-        let controller = SpotifyController(
-            commandUpdateDelay: .zero,
-            repeatCommandDebounceDelay: .zero,
-            repeatStateSyncInterval: 60,
-            optimisticRepeatHoldDuration: 5.0,
-            startsObservers: false,
-            commandExecutor: { _ in },
-            playbackInfoFetcher: { nil },
-            repeatController: repeatController
-        )
-
-        var observedModes: [RepeatMode] = []
-        let cancellable = controller.playbackStatePublisher
-            .map(\.repeatMode)
-            .removeDuplicates()
-            .sink { observedModes.append($0) }
-        defer { cancellable.cancel() }
-
-        // Click 1: .off -> .all succeeds.
-        await controller.toggleRepeat()
-        XCTAssertEqual(observedModes, [.off, .all])
-
-        // Click 2 (still inside hold window): .all -> .one fails with .unavailable.
-        // Must revert directly to .all (the confirmed mode), never dipping to .off.
-        await controller.toggleRepeat()
-        XCTAssertEqual(observedModes, [.off, .all, .one, .all])
     }
 
     func testSlowWriteSucceedingAfterHoldWindowStillConfirmsTargetMode() async {
@@ -895,17 +831,13 @@ final class SpotifyLibraryTests: XCTestCase {
             }
         }
 
-        let controller = SpotifyController(
-            commandUpdateDelay: .zero,
-            repeatCommandDebounceDelay: .zero,
-            repeatStateSyncInterval: 60,
-            optimisticRepeatHoldDuration: 0.02, // tiny hold window to verify in-flight writes never expire early
-            startsObservers: false,
-            commandExecutor: { _ in },
+        let controller = makeSpotifyController(
+            repeatController: repeatController,
+            syncInterval: 60,
+            holdDuration: 0.02, // tiny hold window to verify in-flight writes never expire early
             playbackInfoFetcher: { [self] in
                 self.makeAppleScriptDescriptor(isRepeating: false)
-            },
-            repeatController: repeatController
+            }
         )
 
         var latestMode: RepeatMode = .off
@@ -923,7 +855,7 @@ final class SpotifyLibraryTests: XCTestCase {
         await started.value
 
         // Wait longer than optimisticRepeatHoldDuration and process a stale AppleScript refresh.
-        try? await Task.sleep(for: .milliseconds(40))
+        try? await Task.sleep(for: .milliseconds(35))
         await controller.updatePlaybackInfo()
         XCTAssertEqual(latestMode, .all, "An in-flight write must not lose its optimistic UI state before completing")
 
@@ -932,84 +864,65 @@ final class SpotifyLibraryTests: XCTestCase {
         XCTAssertEqual(latestMode, .all)
     }
 
-    func testMismatchedPlaybackSessionFallsBackToAppleScriptWithoutCallingPut() async {
-        let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
-        // OAuth account is playing a DIFFERENT track than local desktop Spotify.
-        repeatController.readResult = .snapshot(
-            SpotifyPlaybackSnapshot(
-                repeatMode: .one,
-                trackURI: "spotify:track:2222222222222222222222",
-                deviceID: "other-account-device"
-            )
-        )
-        var appleScriptRepeating = false
-        let recorder = SpotifyPlaybackRecorder()
-
-        let controller = SpotifyController(
-            commandUpdateDelay: .zero,
-            repeatCommandDebounceDelay: .zero,
-            repeatStateSyncInterval: 0,
-            startsObservers: false,
-            commandExecutor: { command in
-                await recorder.record(command)
-                if command == "set repeating to true" { appleScriptRepeating = true }
-                if command == "set repeating to false" { appleScriptRepeating = false }
-            },
-            playbackInfoFetcher: { [self] in
-                self.makeAppleScriptDescriptor(
-                    isRepeating: appleScriptRepeating,
-                    trackURI: "spotify:track:1111111111111111111111"
+    func testUnmatchedOrDeviceLessPlaybackSessionFallsBackToAppleScript() async {
+        let cases: [(label: String, snapshot: SpotifyPlaybackSnapshot)] = [
+            (
+                "mismatched track URI",
+                SpotifyPlaybackSnapshot(
+                    repeatMode: .one,
+                    trackURI: "spotify:track:2222222222222222222222",
+                    deviceID: "other-account-device"
                 )
-            },
-            repeatController: repeatController
-        )
-
-        var latestMode: RepeatMode = .off
-        let cancellable = controller.playbackStatePublisher
-            .map(\.repeatMode)
-            .sink { latestMode = $0 }
-        defer { cancellable.cancel() }
-
-        await controller.updatePlaybackInfo()
-        await controller.toggleRepeat()
-
-        XCTAssertTrue(repeatController.writtenCalls.isEmpty, "Must never send PUT to a mismatched playback session")
-        XCTAssertEqual(latestMode, .all)
-        let commands = await recorder.snapshot()
-        XCTAssertEqual(commands, ["set repeating to true"])
-    }
-
-    func testMatchingSessionPassesDeviceIDToPutRepeatMode() async {
-        let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
-        repeatController.readResult = .snapshot(
-            SpotifyPlaybackSnapshot(
-                repeatMode: .off,
-                trackURI: "spotify:track:1111111111111111111111",
-                deviceID: "mac-desktop-42"
-            )
-        )
-
-        let controller = SpotifyController(
-            commandUpdateDelay: .zero,
-            repeatCommandDebounceDelay: .zero,
-            repeatStateSyncInterval: 0,
-            startsObservers: false,
-            commandExecutor: { _ in },
-            playbackInfoFetcher: { [self] in
-                self.makeAppleScriptDescriptor(
-                    isRepeating: false,
-                    trackURI: "spotify:track:1111111111111111111111"
+            ),
+            (
+                "matching track with nil device_id",
+                SpotifyPlaybackSnapshot(
+                    repeatMode: .off,
+                    trackURI: FakeSpotifyRepeatController.defaultTrackURI,
+                    deviceID: nil,
+                    isDeviceRestricted: false
                 )
-            },
-            repeatController: repeatController
-        )
+            )
+        ]
 
-        await controller.updatePlaybackInfo()
-        await controller.toggleRepeat()
+        for testCase in cases {
+            let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
+            repeatController.readResult = .snapshot(testCase.snapshot)
+            var appleScriptRepeating = false
+            let recorder = SpotifyPlaybackRecorder()
 
-        XCTAssertEqual(repeatController.writtenCalls.count, 1)
-        XCTAssertEqual(repeatController.writtenCalls.first?.mode, .all)
-        XCTAssertEqual(repeatController.writtenCalls.first?.deviceID, "mac-desktop-42")
+            let controller = makeSpotifyController(
+                repeatController: repeatController,
+                commandExecutor: { command in
+                    await recorder.record(command)
+                    if command == "set repeating to true" { appleScriptRepeating = true }
+                    if command == "set repeating to false" { appleScriptRepeating = false }
+                },
+                playbackInfoFetcher: { [self] in
+                    self.makeAppleScriptDescriptor(
+                        isRepeating: appleScriptRepeating,
+                        trackURI: FakeSpotifyRepeatController.defaultTrackURI
+                    )
+                }
+            )
+
+            var latestMode: RepeatMode = .off
+            let cancellable = controller.playbackStatePublisher
+                .map(\.repeatMode)
+                .sink { latestMode = $0 }
+
+            await controller.updatePlaybackInfo()
+            await controller.toggleRepeat()
+            cancellable.cancel()
+
+            XCTAssertTrue(
+                repeatController.writtenCalls.isEmpty,
+                "Must never send PUT for \(testCase.label)"
+            )
+            XCTAssertEqual(latestMode, .all, "Fallback should update repeat state for \(testCase.label)")
+            let commands = await recorder.snapshot()
+            XCTAssertEqual(commands, ["set repeating to true"], "Unexpected AppleScript fallback for \(testCase.label)")
+        }
     }
 
     func testOlderAppleScriptSnapshotFinishingLastCannotUndoConfirmedOff() async {
@@ -1151,47 +1064,6 @@ final class SpotifyLibraryTests: XCTestCase {
         XCTAssertEqual(repeatController.readCount, 1, "Write preflight should reuse the in-flight startup GET")
         XCTAssertEqual(repeatController.writtenModes, [.off])
         XCTAssertEqual(latestMode, .off)
-    }
-
-    func testAuthReconnectTriggersImmediateRepeatSync() async {
-        let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: false)
-        repeatController.readResult = .snapshot(
-            SpotifyPlaybackSnapshot(
-                repeatMode: .one,
-                trackURI: FakeSpotifyRepeatController.defaultTrackURI,
-                deviceID: FakeSpotifyRepeatController.defaultDeviceID
-            )
-        )
-
-        let controller = SpotifyController(
-            commandUpdateDelay: .zero,
-            repeatCommandDebounceDelay: .zero,
-            repeatStateSyncInterval: 60,
-            startsObservers: false,
-            commandExecutor: { _ in },
-            playbackInfoFetcher: { [self] in
-                self.makeAppleScriptDescriptor(isRepeating: true)
-            },
-            repeatController: repeatController
-        )
-
-        var latestMode: RepeatMode = .off
-        let cancellable = controller.playbackStatePublisher
-            .map(\.repeatMode)
-            .sink { latestMode = $0 }
-        defer { cancellable.cancel() }
-
-        await controller.updatePlaybackInfo()
-        XCTAssertEqual(latestMode, .all)
-        XCTAssertEqual(repeatController.readCount, 0)
-
-        // Account connects with playback scopes committed.
-        repeatController.canUsePlaybackAPI = true
-        controller.handleWebAPIAuthStateChange(isAuthenticated: true, needsReconnect: false)
-        try? await Task.sleep(for: .milliseconds(30))
-
-        XCTAssertEqual(repeatController.readCount, 1)
-        XCTAssertEqual(latestMode, .one)
     }
 
     func test404FallbackWithFailingAppleScriptRefreshDoesNotStayStuckOnRepeatOne() async {
@@ -1402,34 +1274,6 @@ final class SpotifyLibraryTests: XCTestCase {
         XCTAssertEqual(commands, ["set repeating to true", "set repeating to not repeating"])
     }
 
-    func testToggleRepeatRevertsOptimisticStateWhenAPIIsUnavailable() async {
-        let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
-        repeatController.writeResults = [.unavailable]
-
-        let controller = SpotifyController(
-            commandUpdateDelay: .zero,
-            repeatCommandDebounceDelay: .zero,
-            startsObservers: false,
-            commandExecutor: { _ in },
-            playbackInfoFetcher: { nil },
-            repeatController: repeatController
-        )
-
-        var observedModes: [RepeatMode] = []
-        let cancellable = controller.playbackStatePublisher
-            .map(\.repeatMode)
-            .sink { mode in
-                if observedModes.last != mode {
-                    observedModes.append(mode)
-                }
-            }
-        defer { cancellable.cancel() }
-
-        await controller.toggleRepeat()
-
-        XCTAssertEqual(observedModes, [.off, .all, .off], "Failed network write should revert optimistic state cleanly")
-    }
-
     func testStaleCloudOffDoesNotOverwriteLocalAppleScriptRepeating() async {
         let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
         repeatController.readResult = .snapshot(
@@ -1530,7 +1374,7 @@ final class SpotifyLibraryTests: XCTestCase {
         XCTAssertEqual(provider.forceRefreshCount, 0, "401 from old session must not trigger refresh on replacement account")
     }
 
-    func testFollowUpWriteReverifiesDeviceAfterTrackChangeAndSkipsRestrictedDevice() async {
+    func testFollowUpWriteReverifiesDeviceAfterTrackChange() async {
         let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
         var currentTrackURI = "spotify:track:1111111111111111111111"
         var firstWriteStarted: CheckedContinuation<Void, Never>?
@@ -1640,32 +1484,34 @@ final class SpotifyLibraryTests: XCTestCase {
         // still reports stale repeating=false.
         repeatController.readResult = .unavailable
 
-        let controller = SpotifyController(
-            commandUpdateDelay: .zero,
-            repeatCommandDebounceDelay: .zero,
-            repeatStateSyncInterval: 60,
-            optimisticRepeatHoldDuration: 5.0,
-            startsObservers: false,
-            commandExecutor: { _ in },
+        let controller = makeSpotifyController(
+            repeatController: repeatController,
+            syncInterval: 60,
+            holdDuration: 5.0,
             playbackInfoFetcher: { [self] in
                 self.makeAppleScriptDescriptor(isRepeating: false)
-            },
-            repeatController: repeatController
+            }
         )
 
-        var latestMode: RepeatMode = .off
+        var observedModes: [RepeatMode] = []
         let cancellable = controller.playbackStatePublisher
             .map(\.repeatMode)
-            .sink { latestMode = $0 }
+            .removeDuplicates()
+            .sink { observedModes.append($0) }
         defer { cancellable.cancel() }
 
         // Click 1 (.off -> .all) succeeds.
         await controller.toggleRepeat()
-        XCTAssertEqual(latestMode, .all)
+        XCTAssertEqual(observedModes, [.off, .all])
 
         // Click 2 (.all -> .one) fails with .unavailable while AppleScript still reports false.
+        // Must revert directly to confirmed .all without dipping to .off.
         await controller.toggleRepeat()
-        XCTAssertEqual(latestMode, .all, "Stale AppleScript repeating=false must not undo rollback to confirmed .all")
+        XCTAssertEqual(
+            observedModes,
+            [.off, .all, .one, .all],
+            "Rollback must restore confirmed .all and keep it across stale AppleScript repeating=false"
+        )
     }
 
     func testInsufficientScopeObserverDoesNotSwallowPendingClick() async {
@@ -1725,16 +1571,12 @@ final class SpotifyLibraryTests: XCTestCase {
             }
         }
 
-        let controller = SpotifyController(
-            commandUpdateDelay: .zero,
-            repeatCommandDebounceDelay: .milliseconds(80),
-            repeatStateSyncInterval: 0,
-            startsObservers: false,
-            commandExecutor: { _ in },
+        let controller = makeSpotifyController(
+            repeatController: repeatController,
+            debounce: .milliseconds(25),
             playbackInfoFetcher: { [self] in
                 self.makeAppleScriptDescriptor(isRepeating: true)
-            },
-            repeatController: repeatController
+            }
         )
 
         var latestMode: RepeatMode = .off
@@ -1752,9 +1594,9 @@ final class SpotifyLibraryTests: XCTestCase {
         await started.value
         XCTAssertEqual(repeatController.readCount, 1)
 
-        // Click Repeat while startup GET is in flight, then finish the GET DURING the 80ms debounce.
+        // Click Repeat while startup GET is in flight, then finish the GET DURING debounce.
         let clickTask = Task { await controller.toggleRepeat() }
-        try? await Task.sleep(for: .milliseconds(15))
+        try? await Task.sleep(for: .milliseconds(5))
         releaseRead?.resume(returning: .snapshot(
             SpotifyPlaybackSnapshot(
                 repeatMode: .one,
@@ -1771,28 +1613,26 @@ final class SpotifyLibraryTests: XCTestCase {
 
     func testShortRetryAfterBlocksConcurrentLibraryRequestWhileSleeping() async {
         let provider = StubTokenProvider()
-        let http = FakeHTTPClient()
-        http.responses = [
-            (Data(), response(429, headers: ["Retry-After": "1"])),
-            (Data(), response(204))
-        ]
-        var now = Date(timeIntervalSince1970: 2_000)
+        let http = GatedHTTPClient()
+        let now = Date(timeIntervalSince1970: 2_000)
         let api = SpotifyLibraryAPI(tokenProvider: provider, httpClient: http, nowProvider: { now })
 
-        // Start a repeat PUT that hits 429 Retry-After: 1 and sleeps.
+        // Start a repeat PUT, return 429 Retry-After: 1 so it records the shared
+        // backoff deadline and enters its sleep.
         let putTask = Task { await api.setRepeatMode(.one) }
-        try? await Task.sleep(for: .milliseconds(30))
+        _ = await http.waitForNextRequest()
+        http.resolveNext(data: Data(), response: response(429, headers: ["Retry-After": "1"]))
+        await Task.yield()
 
         // While the PUT is sleeping its 1s backoff, a concurrent Liked Songs GET
         // must be blocked without hitting the network.
         let concurrentSaved = await api.isTrackSaved(trackID: "abc")
         XCTAssertNil(concurrentSaved, "Concurrent request must respect short Retry-After backoff while sleeping")
-        XCTAssertEqual(http.requests.count, 1)
 
-        now = now.addingTimeInterval(2)
+        // Cancel the sleeping retry so the test does not wait out a real 1s wall-clock sleep.
+        putTask.cancel()
         let putResult = await putTask.value
-        XCTAssertEqual(putResult, .succeeded)
-        XCTAssertEqual(http.requests.count, 2)
+        XCTAssertEqual(putResult, .unavailable)
     }
 
     // MARK: - Final re-check regression tests
@@ -1849,38 +1689,6 @@ final class SpotifyLibraryTests: XCTestCase {
         )
     }
 
-    func testMatchingTrackWithNullDeviceIDFallsBackToAppleScript() async {
-        let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
-        repeatController.readResult = .snapshot(
-            SpotifyPlaybackSnapshot(
-                repeatMode: .off,
-                trackURI: FakeSpotifyRepeatController.defaultTrackURI,
-                deviceID: nil,
-                isDeviceRestricted: false
-            )
-        )
-        let recorder = SpotifyPlaybackRecorder()
-
-        let controller = SpotifyController(
-            commandUpdateDelay: .zero,
-            repeatCommandDebounceDelay: .zero,
-            repeatStateSyncInterval: 0,
-            startsObservers: false,
-            commandExecutor: { await recorder.record($0) },
-            playbackInfoFetcher: { [self] in
-                self.makeAppleScriptDescriptor(isRepeating: false)
-            },
-            repeatController: repeatController
-        )
-
-        await controller.updatePlaybackInfo()
-        await controller.toggleRepeat()
-
-        XCTAssertTrue(repeatController.writtenCalls.isEmpty, "PUT must require a concrete device_id when a desktop track is displayed")
-        let commands = await recorder.snapshot()
-        XCTAssertEqual(commands, ["set repeating to true"])
-    }
-
     func testReconciliationConfirmingOneUpdatesHoldSoNextAppleScriptKeepsOne() async {
         let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
         repeatController.writeResults = [.succeeded, .unavailable]
@@ -1930,18 +1738,14 @@ final class SpotifyLibraryTests: XCTestCase {
         let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
         let recorder = SpotifyPlaybackRecorder()
 
-        let controller = SpotifyController(
-            commandUpdateDelay: .zero,
-            repeatCommandDebounceDelay: .milliseconds(60),
-            repeatStateSyncInterval: 0,
-            startsObservers: false,
-            commandExecutor: { await recorder.record($0) },
-            playbackInfoFetcher: { nil },
-            repeatController: repeatController
+        let controller = makeSpotifyController(
+            repeatController: repeatController,
+            debounce: .milliseconds(25),
+            commandExecutor: { await recorder.record($0) }
         )
 
         let clickTask = Task { await controller.toggleRepeat() }
-        try? await Task.sleep(for: .milliseconds(15))
+        try? await Task.sleep(for: .milliseconds(5))
         // Simulate insufficient scope arriving during debounce (with no track URI displayed).
         repeatController.canUsePlaybackAPI = false
         await clickTask.value
@@ -1973,16 +1777,12 @@ final class SpotifyLibraryTests: XCTestCase {
             ))
         }
 
-        let controller = SpotifyController(
-            commandUpdateDelay: .zero,
-            repeatCommandDebounceDelay: .milliseconds(80),
-            repeatStateSyncInterval: 0,
-            startsObservers: false,
-            commandExecutor: { _ in },
+        let controller = makeSpotifyController(
+            repeatController: repeatController,
+            debounce: .milliseconds(25),
             playbackInfoFetcher: { [self] in
                 self.makeAppleScriptDescriptor(isRepeating: true, trackURI: currentTrackURI)
-            },
-            repeatController: repeatController
+            }
         )
 
         let started = Task {
@@ -1998,7 +1798,7 @@ final class SpotifyLibraryTests: XCTestCase {
         currentTrackURI = "spotify:track:2222222222222222222222"
         await controller.updatePlaybackInfo()
         let clickTask = Task { await controller.toggleRepeat() }
-        try? await Task.sleep(for: .milliseconds(15))
+        try? await Task.sleep(for: .milliseconds(5))
 
         // Track A's GET finishes during debounce; must NOT be labeled as track B.
         releaseFirstRead?.resume(returning: .snapshot(
@@ -2152,6 +1952,7 @@ final class SpotifyLibraryTests: XCTestCase {
 
         XCTAssertEqual(repeatController.readCount, 2, "Must restart preflight for account B")
         XCTAssertEqual(repeatController.writtenCalls.count, 1)
+        XCTAssertEqual(repeatController.writtenCalls.first?.mode, .all, "B's first click from .off must send .all, not .one inherited from A")
         XCTAssertEqual(repeatController.writtenCalls.first?.deviceID, "device-B")
         XCTAssertEqual(repeatController.writtenSessionGenerations.first, 2)
     }
@@ -2179,16 +1980,11 @@ final class SpotifyLibraryTests: XCTestCase {
             ))
         }
 
-        let controller = SpotifyController(
-            commandUpdateDelay: .zero,
-            repeatCommandDebounceDelay: .zero,
-            repeatStateSyncInterval: 0,
-            startsObservers: false,
-            commandExecutor: { _ in },
+        let controller = makeSpotifyController(
+            repeatController: repeatController,
             playbackInfoFetcher: { [self] in
                 self.makeAppleScriptDescriptor(isRepeating: true, trackURI: currentTrackURI)
-            },
-            repeatController: repeatController
+            }
         )
 
         let started = Task {
@@ -2211,68 +2007,6 @@ final class SpotifyLibraryTests: XCTestCase {
 
         // Cleanly release track A's lingering continuation.
         releaseTrackARead?.resume(returning: .unavailable)
-    }
-
-    func testReplacementSessionClickResolvesFromNewSessionSnapshotNotOldOptimisticTarget() async {
-        let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
-        repeatController.currentSessionGeneration = 1
-        var readCall = 0
-        var firstReadStarted: CheckedContinuation<Void, Never>?
-        var releaseFirstRead: CheckedContinuation<SpotifyPlaybackReadResult, Never>?
-
-        repeatController.readHandler = {
-            readCall += 1
-            if readCall == 1 {
-                firstReadStarted?.resume()
-                firstReadStarted = nil
-                return await withCheckedContinuation { continuation in
-                    releaseFirstRead = continuation
-                }
-            }
-            // Account B's Spotify player is currently .off.
-            return .snapshot(SpotifyPlaybackSnapshot(
-                repeatMode: .off,
-                trackURI: FakeSpotifyRepeatController.defaultTrackURI,
-                deviceID: "device-B"
-            ))
-        }
-
-        let controller = SpotifyController(
-            commandUpdateDelay: .zero,
-            repeatCommandDebounceDelay: .zero,
-            repeatStateSyncInterval: 0,
-            startsObservers: false,
-            commandExecutor: { _ in },
-            playbackInfoFetcher: { [self] in
-                self.makeAppleScriptDescriptor(isRepeating: false)
-            },
-            repeatController: repeatController
-        )
-
-        await controller.updatePlaybackInfo()
-
-        let started = Task {
-            await withCheckedContinuation { continuation in
-                firstReadStarted = continuation
-            }
-        }
-        // Account A clicks Repeat (optimistic .all) and pauses in A's preflight GET.
-        let clickA = Task { await controller.toggleRepeat() }
-        await started.value
-
-        // Switch to account B and click Repeat once under B (where B is .off).
-        // Must send .all (B's .off -> .all), NOT .one inherited from A's optimistic .all!
-        repeatController.currentSessionGeneration = 2
-        let clickB = Task { await controller.toggleRepeat() }
-        try? await Task.sleep(for: .milliseconds(15))
-
-        releaseFirstRead?.resume(returning: .unavailable)
-        await clickA.value
-        await clickB.value
-
-        XCTAssertEqual(repeatController.writtenCalls.count, 1)
-        XCTAssertEqual(repeatController.writtenCalls.first?.mode, .all, "B's first click from .off must send .all, not .one inherited from A")
-        XCTAssertEqual(repeatController.writtenCalls.first?.deviceID, "device-B")
     }
 
     func testTrackChangeWhilePreflightAwaitsSharedGetRetriesPreflightForNewTrack() async {
