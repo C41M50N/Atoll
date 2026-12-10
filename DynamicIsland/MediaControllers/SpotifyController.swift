@@ -364,6 +364,7 @@ class SpotifyController: MediaControllerProtocol {
                     self.desiredRepeatSessionGeneration = nil
                     self.inFlightRepeatTarget = nil
                     self.pendingProvisionalClickCount = 0
+                    self.pendingProvisionalClickSessionGeneration = nil
                     self.repeatWriteWorkerTask = nil
                 }
                 return
@@ -419,6 +420,7 @@ class SpotifyController: MediaControllerProtocol {
                     self.desiredRepeatSessionGeneration = nil
                     self.inFlightRepeatTarget = nil
                     self.pendingProvisionalClickCount = 0
+                    self.pendingProvisionalClickSessionGeneration = nil
                     self.verifiedSessionTrackURI = nil
                     self.verifiedDeviceID = nil
                     self.verifiedSessionGeneration = nil
@@ -506,6 +508,7 @@ class SpotifyController: MediaControllerProtocol {
                     self.desiredRepeatTarget = nil
                     self.desiredRepeatSessionGeneration = nil
                     self.pendingProvisionalClickCount = 0
+                    self.pendingProvisionalClickSessionGeneration = nil
                     self.confirmedRepeatHold = nil
                     self.lastConfirmedRepeatHoldUntil = .distantPast
                     self.verifiedSessionTrackURI = nil
@@ -532,6 +535,7 @@ class SpotifyController: MediaControllerProtocol {
                     self.lastConfirmedRepeatHoldUntil = holdUntil
                     self.hasResolvedWebAPIRepeatForCurrentRun = true
                     self.pendingProvisionalClickCount = 0
+                    self.pendingProvisionalClickSessionGeneration = nil
                     self.lastRepeatSyncDate = now
                     if hasQueuedFollowUp {
                         return .continueLoop
@@ -571,6 +575,7 @@ class SpotifyController: MediaControllerProtocol {
                     let capturedRepeatGeneration = self.repeatRequestGeneration
                     let capturedSessionGeneration = step.sessionGeneration
                     self.pendingProvisionalClickCount = 0
+                    self.pendingProvisionalClickSessionGeneration = nil
                     self.repeatWriteWorkerTask = nil
                     let now = Date()
                     if now < self.lastConfirmedRepeatHoldUntil {
@@ -726,6 +731,7 @@ class SpotifyController: MediaControllerProtocol {
                 self.desiredRepeatTarget = nil
                 self.desiredRepeatSessionGeneration = nil
                 self.pendingProvisionalClickCount = 0
+                self.pendingProvisionalClickSessionGeneration = nil
                 self.verifiedSessionTrackURI = nil
                 self.verifiedDeviceID = nil
                 self.verifiedSessionGeneration = nil
@@ -812,6 +818,7 @@ class SpotifyController: MediaControllerProtocol {
                 self.desiredRepeatTarget = nil
                 self.desiredRepeatSessionGeneration = nil
                 self.pendingProvisionalClickCount = 0
+                self.pendingProvisionalClickSessionGeneration = nil
                 self.repeatWriteWorkerTask = nil
                 let fallbackMode: RepeatMode = (self.lastObservedAppleScriptRepeating ?? false) ? .all : .off
                 self.lastConfirmedRepeatMode = fallbackMode
@@ -867,7 +874,8 @@ class SpotifyController: MediaControllerProtocol {
                 self.hasResolvedWebAPIRepeatForCurrentRun = true
                 self.lastRepeatSyncDate = Date()
 
-                let isReplacementSessionClick = self.pendingProvisionalClickSessionGeneration == expectedSession
+                let isReplacementSessionClick = self.pendingProvisionalClickCount > 0
+                    && self.pendingProvisionalClickSessionGeneration == expectedSession
                 if isReplacementSessionClick || !(snapshot.repeatMode == .off && self.lastObservedAppleScriptRepeating == true) {
                     self.lastConfirmedRepeatMode = snapshot.repeatMode
                 }
@@ -900,6 +908,7 @@ class SpotifyController: MediaControllerProtocol {
                 self.desiredRepeatTarget = nil
                 self.desiredRepeatSessionGeneration = nil
                 self.pendingProvisionalClickCount = 0
+                self.pendingProvisionalClickSessionGeneration = nil
                 self.repeatWriteWorkerTask = nil
                 let now = Date()
                 if now < self.lastConfirmedRepeatHoldUntil {

@@ -2401,13 +2401,17 @@ final class SpotifyLibraryTests: XCTestCase {
         // Switch to account B while A's PUT is still in flight.
         repeatController.currentSessionGeneration = 2
 
-        // B clicks twice, with a repeating=false AppleScript refresh in between!
+        // B clicks twice, with a repeating=false AppleScript refresh in between,
+        // then AppleScript returns to repeating=true before preflight resolves so
+        // the replacement-session snapshot override is genuinely exercised.
         let clickB1 = Task { await controller.toggleRepeat() }
         try? await Task.sleep(for: .milliseconds(10))
         appleScriptRepeating = false
         await controller.updatePlaybackInfo()
         let clickB2 = Task { await controller.toggleRepeat() }
         try? await Task.sleep(for: .milliseconds(10))
+        appleScriptRepeating = true
+        await controller.updatePlaybackInfo()
 
         // Release A's PUT; B's preflight resolves from B's `.off` snapshot + 2 clicks -> `.one`!
         releaseFirstWrite?.resume(returning: .unavailable)
