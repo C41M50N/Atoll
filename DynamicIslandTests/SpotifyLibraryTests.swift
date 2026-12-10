@@ -2212,4 +2212,131 @@ final class SpotifyLibraryTests: XCTestCase {
         // Cleanly release track A's lingering continuation.
         releaseTrackARead?.resume(returning: .unavailable)
     }
+
+    func testReplacementSessionClickResolvesFromNewSessionSnapshotNotOldOptimisticTarget() async {
+        let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
+        repeatController.currentSessionGeneration = 1
+        var readCall = 0
+        var firstReadStarted: CheckedContinuation<Void, Never>?
+        var releaseFirstRead: CheckedContinuation<SpotifyPlaybackReadResult, Never>?
+
+        repeatController.readHandler = {
+            readCall += 1
+            if readCall == 1 {
+                firstReadStarted?.resume()
+                firstReadStarted = nil
+                return await withCheckedContinuation { continuation in
+                    releaseFirstRead = continuation
+                }
+            }
+            // Account B's Spotify player is currently .off.
+            return .snapshot(SpotifyPlaybackSnapshot(
+                repeatMode: .off,
+                trackURI: FakeSpotifyRepeatController.defaultTrackURI,
+                deviceID: "device-B"
+            ))
+        }
+
+        let controller = SpotifyController(
+            commandUpdateDelay: .zero,
+            repeatCommandDebounceDelay: .zero,
+            repeatStateSyncInterval: 0,
+            startsObservers: false,
+            commandExecutor: { _ in },
+            playbackInfoFetcher: { [self] in
+                self.makeAppleScriptDescriptor(isRepeating: false)
+            },
+            repeatController: repeatController
+        )
+
+        await controller.updatePlaybackInfo()
+
+        let started = Task {
+            await withCheckedContinuation { continuation in
+                firstReadStarted = continuation
+            }
+        }
+        // Account A clicks Repeat (optimistic .all) and pauses in A's preflight GET.
+        let clickA = Task { await controller.toggleRepeat() }
+        await started.value
+
+        // Switch to account B and click Repeat once under B (where B is .off).
+        // Must send .all (B's .off -> .all), NOT .one inherited from A's optimistic .all!
+        repeatController.currentSessionGeneration = 2
+        let clickB = Task { await controller.toggleRepeat() }
+        try? await Task.sleep(for: .milliseconds(15))
+
+        releaseFirstRead?.resume(returning: .unavailable)
+        await clickA.value
+        await clickB.value
+
+        XCTAssertEqual(repeatController.writtenCalls.count, 1)
+        XCTAssertEqual(repeatController.writtenCalls.first?.mode, .all, "B's first click from .off must send .all, not .one inherited from A")
+        XCTAssertEqual(repeatController.writtenCalls.first?.deviceID, "device-B")
+    }
+
+    func testTrackChangeWhilePreflightAwaitsSharedGetRetriesPreflightForNewTrack() async {
+        let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
+        var currentTrackURI = "spotify:track:1111111111111111111111"
+        var readCall = 0
+        var trackAReadStarted: CheckedContinuation<Void, Never>?
+        var releaseTrackARead: CheckedContinuation<SpotifyPlaybackReadResult, Never>?
+
+        repeatController.readHandler = {
+            readCall += 1
+            if readCall == 1 {
+                trackAReadStarted?.resume()
+                trackAReadStarted = nil
+                return await withCheckedContinuation { continuation in
+                    releaseTrackARead = continuation
+                }
+            }
+            return .snapshot(SpotifyPlaybackSnapshot(
+                repeatMode: .all,
+                trackURI: "spotify:track:2222222222222222222222",
+                deviceID: "device-B"
+            ))
+        }
+
+        let controller = SpotifyController(
+            commandUpdateDelay: .zero,
+            repeatCommandDebounceDelay: .zero,
+            repeatStateSyncInterval: 0,
+            startsObservers: false,
+            commandExecutor: { _ in },
+            playbackInfoFetcher: { [self] in
+                self.makeAppleScriptDescriptor(isRepeating: true, trackURI: currentTrackURI)
+            },
+            repeatController: repeatController
+        )
+
+        let started = Task {
+            await withCheckedContinuation { continuation in
+                trackAReadStarted = continuation
+            }
+        }
+        // Start background GET for track A.
+        await controller.updatePlaybackInfo()
+        await started.value
+
+        // Click Repeat while on track A (preflight joins track A's shared GET).
+        let clickTask = Task { await controller.toggleRepeat() }
+        try? await Task.sleep(for: .milliseconds(15))
+
+        // Track switches to B while preflight is awaiting track A's GET.
+        currentTrackURI = "spotify:track:2222222222222222222222"
+        await controller.updatePlaybackInfo()
+
+        // Track A's GET now finishes with track A's snapshot; preflight must retry for track B!
+        releaseTrackARead?.resume(returning: .snapshot(SpotifyPlaybackSnapshot(
+            repeatMode: .all,
+            trackURI: "spotify:track:1111111111111111111111",
+            deviceID: "device-A"
+        )))
+        await clickTask.value
+
+        XCTAssertEqual(repeatController.readCount, 2, "Preflight must retry GET for track B when track changes during await")
+        XCTAssertEqual(repeatController.writtenCalls.count, 1)
+        XCTAssertEqual(repeatController.writtenCalls.first?.deviceID, "device-B")
+    }
 }

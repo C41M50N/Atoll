@@ -66,6 +66,7 @@ class SpotifyController: MediaControllerProtocol {
     private var desiredRepeatTarget: RepeatMode?
     private var desiredRepeatSessionGeneration: UInt64?
     private var inFlightRepeatTarget: RepeatMode?
+    private var inFlightRepeatSessionGeneration: UInt64?
     private var pendingProvisionalClickCount: Int = 0
     private var repeatWriteWorkerTask: Task<Void, Never>?
     private var repeatSyncTask: Task<SpotifyPlaybackReadResult?, Never>?
@@ -284,13 +285,34 @@ class SpotifyController: MediaControllerProtocol {
                 return (nil, true)
             }
 
-            let targetMode = self.playbackState.repeatMode.nextMode
-            self.desiredRepeatTarget = targetMode
-            self.desiredRepeatSessionGeneration = controller.currentSessionGeneration
-            self.confirmedRepeatHold = nil
-            if !self.hasResolvedWebAPIRepeatForCurrentRun && self.lastObservedAppleScriptRepeating == true {
-                self.pendingProvisionalClickCount += 1
+            let currentSession = controller.currentSessionGeneration
+            let replacingEarlierSessionClick =
+                (self.desiredRepeatSessionGeneration != nil && self.desiredRepeatSessionGeneration != currentSession)
+                || (self.inFlightRepeatSessionGeneration != nil && self.inFlightRepeatSessionGeneration != currentSession)
+
+            let targetMode: RepeatMode
+            if replacingEarlierSessionClick {
+                // Do not inherit the superseded account's optimistic target:
+                // reset the click count and resolve the new session's clicks
+                // from the replacement account's GET /me/player snapshot.
+                let localBase: RepeatMode = (self.lastObservedAppleScriptRepeating ?? false) ? .all : .off
+                targetMode = localBase.nextMode
+                self.pendingProvisionalClickCount = 1
+                self.hasResolvedWebAPIRepeatForCurrentRun = false
+                self.verifiedSessionTrackURI = nil
+                self.verifiedDeviceID = nil
+                self.verifiedSessionGeneration = nil
+            } else {
+                targetMode = self.playbackState.repeatMode.nextMode
+                if !self.hasResolvedWebAPIRepeatForCurrentRun
+                    && (self.lastObservedAppleScriptRepeating == true || self.pendingProvisionalClickCount > 0) {
+                    self.pendingProvisionalClickCount += 1
+                }
             }
+
+            self.desiredRepeatTarget = targetMode
+            self.desiredRepeatSessionGeneration = currentSession
+            self.confirmedRepeatHold = nil
 
             // Cancel any sleeping trailing sync, but keep an already in-flight
             // read alive so the worker can reuse it for session/provisional
@@ -427,6 +449,7 @@ class SpotifyController: MediaControllerProtocol {
                 self.desiredRepeatTarget = nil
                 self.desiredRepeatSessionGeneration = nil
                 self.inFlightRepeatTarget = target
+                self.inFlightRepeatSessionGeneration = currentSession
                 return .dispatch(
                     controller: controller,
                     target: target,
@@ -463,6 +486,7 @@ class SpotifyController: MediaControllerProtocol {
 
             let action: PostWriteAction = await MainActor.run {
                 self.inFlightRepeatTarget = nil
+                self.inFlightRepeatSessionGeneration = nil
                 let sessionChanged = step.controller.currentSessionGeneration != step.sessionGeneration
                 if sessionChanged {
                     // Drop any clicks queued under the superseded session, but
@@ -679,6 +703,7 @@ class SpotifyController: MediaControllerProtocol {
             needsRead: Bool,
             desiredSnapshot: RepeatMode?,
             queuedSession: UInt64?,
+            displayedTrackAtStart: String?,
             controller: any SpotifyRepeatControlling,
             bufferedResult: SpotifyPlaybackReadResult?,
             inFlightSync: Task<SpotifyPlaybackReadResult?, Never>?
@@ -686,7 +711,7 @@ class SpotifyController: MediaControllerProtocol {
             let controller = self.repeatControllerProvider()
             guard let desired = self.desiredRepeatTarget else {
                 self.repeatWriteWorkerTask = nil
-                return (false, nil, nil, controller, nil, nil)
+                return (false, nil, nil, nil, controller, nil, nil)
             }
             let currentSession = controller.currentSessionGeneration
             if let queuedSession = self.desiredRepeatSessionGeneration,
@@ -707,7 +732,7 @@ class SpotifyController: MediaControllerProtocol {
                     updated.repeatMode = fallbackMode
                     self.playbackState = updated
                 }
-                return (false, nil, nil, controller, nil, nil)
+                return (false, nil, nil, nil, controller, nil, nil)
             }
 
             let needsSessionMatch = self.currentDisplayedTrackURI != nil
@@ -715,10 +740,10 @@ class SpotifyController: MediaControllerProtocol {
                     || self.verifiedDeviceID == nil
                     || self.verifiedSessionGeneration != currentSession)
             let needsProvisionalResolve = !self.hasResolvedWebAPIRepeatForCurrentRun
-                && self.lastObservedAppleScriptRepeating == true
+                && (self.lastObservedAppleScriptRepeating == true || self.pendingProvisionalClickCount > 0)
             guard needsSessionMatch || needsProvisionalResolve else {
                 self.bufferedSyncResultForWrite = nil
-                return (false, desired, currentSession, controller, nil, nil)
+                return (false, desired, currentSession, self.currentDisplayedTrackURI, controller, nil, nil)
             }
 
             var buffered: SpotifyPlaybackReadResult?
@@ -744,6 +769,7 @@ class SpotifyController: MediaControllerProtocol {
                 true,
                 desired,
                 currentSession,
+                self.currentDisplayedTrackURI,
                 controller,
                 buffered,
                 matchingInFlightSync
@@ -787,6 +813,19 @@ class SpotifyController: MediaControllerProtocol {
                     updated.repeatMode = fallbackMode
                     self.playbackState = updated
                 }
+                return .stop
+            }
+
+            // If the displayed desktop track changed while awaiting the GET,
+            // discard this stale snapshot and re-run preflight for the new track.
+            if self.currentDisplayedTrackURI != check.displayedTrackAtStart {
+                self.verifiedSessionTrackURI = nil
+                self.verifiedDeviceID = nil
+                self.verifiedSessionGeneration = nil
+                if self.desiredRepeatTarget != nil {
+                    return .retryPreflight
+                }
+                self.repeatWriteWorkerTask = nil
                 return .stop
             }
 
@@ -878,6 +917,7 @@ class SpotifyController: MediaControllerProtocol {
         desiredRepeatTarget = nil
         desiredRepeatSessionGeneration = nil
         inFlightRepeatTarget = nil
+        inFlightRepeatSessionGeneration = nil
         pendingProvisionalClickCount = 0
         confirmedRepeatHold = nil
         lastConfirmedRepeatHoldUntil = .distantPast
