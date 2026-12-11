@@ -17,41 +17,16 @@
  */
 
 import Combine
-import Defaults
 import Security
 import XCTest
 @testable import Atoll
 
 /// Exercises the seams the Spotify refactor introduced: the token store,
-/// the HTTP client, and the auth session are all injectable, so the OAuth
-/// service and the library API can be driven with no network.
+/// metadata store, HTTP client, and auth session are all injectable, so the
+/// OAuth service and the library API can be driven with no network and without
+/// mutating live UserDefaults.
 @MainActor
 final class SpotifyLibraryTests: XCTestCase {
-
-    private var savedClientID: String = ""
-    private var savedTokenExpiration: Double = 0
-    private var savedGrantedScopes: String = ""
-    private var savedLegacyAccessToken: String = ""
-    private var savedLegacyRefreshToken: String = ""
-
-    override func setUp() {
-        super.setUp()
-        savedClientID = Defaults[.spotifyLibraryClientID]
-        savedTokenExpiration = Defaults[.spotifyLibraryTokenExpiration]
-        savedGrantedScopes = Defaults[.spotifyLibraryGrantedScopes]
-        savedLegacyAccessToken = Defaults[.spotifyLibraryAccessToken]
-        savedLegacyRefreshToken = Defaults[.spotifyLibraryRefreshToken]
-        Defaults[.spotifyLibraryGrantedScopes] = ""
-    }
-
-    override func tearDown() {
-        Defaults[.spotifyLibraryClientID] = savedClientID
-        Defaults[.spotifyLibraryTokenExpiration] = savedTokenExpiration
-        Defaults[.spotifyLibraryGrantedScopes] = savedGrantedScopes
-        Defaults[.spotifyLibraryAccessToken] = savedLegacyAccessToken
-        Defaults[.spotifyLibraryRefreshToken] = savedLegacyRefreshToken
-        super.tearDown()
-    }
 
     // MARK: - Fakes
 
@@ -217,8 +192,10 @@ final class SpotifyLibraryTests: XCTestCase {
         let store = FakeTokenStore()
         store.storage[.accessToken] = "old-access"
         store.storage[.refreshToken] = "revoked-refresh"
-        Defaults[.spotifyLibraryClientID] = "test-client-id"
-        Defaults[.spotifyLibraryTokenExpiration] = 0  // force a refresh
+        let metadata = InMemorySpotifyAuthMetadataStore(
+            clientID: "test-client-id",
+            tokenExpiration: 0 // force a refresh
+        )
 
         let http = FakeHTTPClient()
         http.responses = [
@@ -227,7 +204,8 @@ final class SpotifyLibraryTests: XCTestCase {
         let service = SpotifyOAuthService(
             tokenStore: store,
             httpClient: http,
-            authSession: NoopAuthSession()
+            authSession: NoopAuthSession(),
+            metadataStore: metadata
         )
 
         let token = await service.validAccessToken(forceRefresh: false)
@@ -241,14 +219,17 @@ final class SpotifyLibraryTests: XCTestCase {
         let store = FakeTokenStore()
         store.storage[.accessToken] = "cached-access"
         store.storage[.refreshToken] = "refresh"
-        Defaults[.spotifyLibraryClientID] = "test-client-id"
-        Defaults[.spotifyLibraryTokenExpiration] = Date().timeIntervalSince1970 + 3600
+        let metadata = InMemorySpotifyAuthMetadataStore(
+            clientID: "test-client-id",
+            tokenExpiration: Date().timeIntervalSince1970 + 3600
+        )
 
         let http = FakeHTTPClient()
         let service = SpotifyOAuthService(
             tokenStore: store,
             httpClient: http,
-            authSession: NoopAuthSession()
+            authSession: NoopAuthSession(),
+            metadataStore: metadata
         )
 
         let token = await service.validAccessToken(forceRefresh: false)
@@ -266,38 +247,44 @@ final class SpotifyLibraryTests: XCTestCase {
     // MARK: - Legacy migration (item 2: no data loss on a failed Keychain write)
 
     func testMigrationKeepsDefaultsWhenKeychainWriteFails() {
-        Defaults[.spotifyLibraryAccessToken] = "legacy-access"
-        Defaults[.spotifyLibraryRefreshToken] = "legacy-refresh"
+        let metadata = InMemorySpotifyAuthMetadataStore(
+            legacyAccessToken: "legacy-access",
+            legacyRefreshToken: "legacy-refresh"
+        )
         let store = FakeTokenStore()
         store.writeFailure = errSecIO  // simulate the Keychain rejecting the write
 
         _ = SpotifyLibraryManager(
             tokenStore: store,
             httpClient: FakeHTTPClient(),
-            authSession: NoopAuthSession()
+            authSession: NoopAuthSession(),
+            metadataStore: metadata
         )
 
-        XCTAssertEqual(Defaults[.spotifyLibraryAccessToken], "legacy-access",
+        XCTAssertEqual(metadata.legacyAccessToken, "legacy-access",
                        "A failed Keychain write must not drop the only copy of the token")
-        XCTAssertEqual(Defaults[.spotifyLibraryRefreshToken], "legacy-refresh")
+        XCTAssertEqual(metadata.legacyRefreshToken, "legacy-refresh")
     }
 
     func testMigrationClearsDefaultsOnSuccessfulWrite() {
-        Defaults[.spotifyLibraryAccessToken] = "legacy-access"
-        Defaults[.spotifyLibraryRefreshToken] = "legacy-refresh"
+        let metadata = InMemorySpotifyAuthMetadataStore(
+            legacyAccessToken: "legacy-access",
+            legacyRefreshToken: "legacy-refresh"
+        )
         let store = FakeTokenStore()
 
         _ = SpotifyLibraryManager(
             tokenStore: store,
             httpClient: FakeHTTPClient(),
-            authSession: NoopAuthSession()
+            authSession: NoopAuthSession(),
+            metadataStore: metadata
         )
 
         XCTAssertEqual(store.storage[.accessToken], "legacy-access")
         XCTAssertEqual(store.storage[.refreshToken], "legacy-refresh")
-        XCTAssertEqual(Defaults[.spotifyLibraryAccessToken], "",
+        XCTAssertEqual(metadata.legacyAccessToken, "",
                        "A confirmed write should clear the legacy Defaults copy")
-        XCTAssertEqual(Defaults[.spotifyLibraryRefreshToken], "")
+        XCTAssertEqual(metadata.legacyRefreshToken, "")
     }
 
     // MARK: - Playback repeat OAuth scopes
@@ -318,6 +305,7 @@ final class SpotifyLibraryTests: XCTestCase {
 
     func testAuthorizeRequestsLibraryAndPlaybackScopesAndStoresGrantedScopes() async throws {
         let store = FakeTokenStore()
+        let metadata = InMemorySpotifyAuthMetadataStore()
         let http = FakeHTTPClient()
         let tokenJSON = """
         {
@@ -332,7 +320,8 @@ final class SpotifyLibraryTests: XCTestCase {
         let service = SpotifyOAuthService(
             tokenStore: store,
             httpClient: http,
-            authSession: authSession
+            authSession: authSession,
+            metadataStore: metadata
         )
 
         try await service.authorize(clientID: "client-123")
@@ -344,19 +333,22 @@ final class SpotifyLibraryTests: XCTestCase {
         XCTAssertTrue(scopes.contains("user-library-modify"))
         XCTAssertTrue(scopes.contains("user-read-playback-state"))
         XCTAssertTrue(scopes.contains("user-modify-playback-state"))
-        XCTAssertTrue(SpotifyOAuthService.hasPlaybackScopes(in: Defaults[.spotifyLibraryGrantedScopes]))
+        XCTAssertTrue(SpotifyOAuthService.hasPlaybackScopes(in: metadata.grantedScopes))
     }
 
     func testManagerFlagsMissingPlaybackScopesFromStoredScopeString() {
-        Defaults[.spotifyLibraryClientID] = "test-client-id"
-        Defaults[.spotifyLibraryGrantedScopes] = "user-library-read user-library-modify"
+        let metadata = InMemorySpotifyAuthMetadataStore(
+            clientID: "test-client-id",
+            grantedScopes: "user-library-read user-library-modify"
+        )
         let store = FakeTokenStore()
         store.storage[.refreshToken] = "refresh-token"
 
         let manager = SpotifyLibraryManager(
             tokenStore: store,
             httpClient: FakeHTTPClient(),
-            authSession: NoopAuthSession()
+            authSession: NoopAuthSession(),
+            metadataStore: metadata
         )
 
         XCTAssertTrue(manager.isAuthenticated)
@@ -365,9 +357,11 @@ final class SpotifyLibraryTests: XCTestCase {
     }
 
     func testManagerFlagsMissingPlaybackScopesAfter403AndStopsCallingAPI() async {
-        Defaults[.spotifyLibraryClientID] = "test-client-id"
-        Defaults[.spotifyLibraryTokenExpiration] = Date().timeIntervalSince1970 + 3600
-        Defaults[.spotifyLibraryGrantedScopes] = ""
+        let metadata = InMemorySpotifyAuthMetadataStore(
+            clientID: "test-client-id",
+            tokenExpiration: Date().timeIntervalSince1970 + 3600,
+            grantedScopes: ""
+        )
         let store = FakeTokenStore()
         store.storage[.accessToken] = "legacy-access"
         store.storage[.refreshToken] = "legacy-refresh"
@@ -379,7 +373,8 @@ final class SpotifyLibraryTests: XCTestCase {
         let manager = SpotifyLibraryManager(
             tokenStore: store,
             httpClient: http,
-            authSession: NoopAuthSession()
+            authSession: NoopAuthSession(),
+            metadataStore: metadata
         )
 
         XCTAssertTrue(manager.canUsePlaybackAPI)
@@ -397,7 +392,7 @@ final class SpotifyLibraryTests: XCTestCase {
         manager.disconnect()
         XCTAssertFalse(manager.isAuthenticated)
         XCTAssertFalse(manager.needsReconnectForPlaybackScopes)
-        XCTAssertEqual(Defaults[.spotifyLibraryGrantedScopes], "")
+        XCTAssertEqual(metadata.grantedScopes, "")
     }
 
     // MARK: - Finding 1: Disconnect during in-flight refresh
@@ -435,9 +430,11 @@ final class SpotifyLibraryTests: XCTestCase {
     }
 
     func testDisconnectDuringInFlightRefreshDoesNotResurrectSession() async {
-        Defaults[.spotifyLibraryClientID] = "test-client-id"
-        Defaults[.spotifyLibraryTokenExpiration] = 0 // force a refresh
-        Defaults[.spotifyLibraryGrantedScopes] = SpotifyOAuthService.scopes
+        let metadata = InMemorySpotifyAuthMetadataStore(
+            clientID: "test-client-id",
+            tokenExpiration: 0, // force a refresh
+            grantedScopes: SpotifyOAuthService.scopes
+        )
         let store = FakeTokenStore()
         store.storage[.accessToken] = "expired-access"
         store.storage[.refreshToken] = "old-refresh"
@@ -446,7 +443,8 @@ final class SpotifyLibraryTests: XCTestCase {
         let manager = SpotifyLibraryManager(
             tokenStore: store,
             httpClient: http,
-            authSession: NoopAuthSession()
+            authSession: NoopAuthSession(),
+            metadataStore: metadata
         )
         XCTAssertTrue(manager.isAuthenticated)
 
@@ -657,9 +655,11 @@ final class SpotifyLibraryTests: XCTestCase {
     }
 
     func testUnrelated403DoesNotSetReconnectAndRefreshPreservesConfirmedScopeRejection() async {
-        Defaults[.spotifyLibraryClientID] = "test-client-id"
-        Defaults[.spotifyLibraryTokenExpiration] = Date().timeIntervalSince1970 + 3600
-        Defaults[.spotifyLibraryGrantedScopes] = SpotifyOAuthService.scopes
+        let metadata = InMemorySpotifyAuthMetadataStore(
+            clientID: "test-client-id",
+            tokenExpiration: Date().timeIntervalSince1970 + 3600,
+            grantedScopes: SpotifyOAuthService.scopes
+        )
         let store = FakeTokenStore()
         store.storage[.accessToken] = "valid-access"
         store.storage[.refreshToken] = "valid-refresh"
@@ -677,7 +677,8 @@ final class SpotifyLibraryTests: XCTestCase {
         let manager = SpotifyLibraryManager(
             tokenStore: store,
             httpClient: http,
-            authSession: NoopAuthSession()
+            authSession: NoopAuthSession(),
+            metadataStore: metadata
         )
 
         let generic = await manager.playbackState()
@@ -690,7 +691,7 @@ final class SpotifyLibraryTests: XCTestCase {
         XCTAssertTrue(manager.needsReconnectForPlaybackScopes)
 
         // Force a background token refresh via a library call.
-        Defaults[.spotifyLibraryTokenExpiration] = 0
+        metadata.tokenExpiration = 0
         let saved = await manager.isTrackSaved(trackID: "abc")
         XCTAssertEqual(saved, true)
         XCTAssertTrue(
@@ -1421,8 +1422,10 @@ final class SpotifyLibraryTests: XCTestCase {
     // MARK: - Follow-up review regression tests
 
     func testRefreshDuringReplacementAuthorizeCannotOverwriteNewAccount() async throws {
-        Defaults[.spotifyLibraryClientID] = "test-client-id"
-        Defaults[.spotifyLibraryTokenExpiration] = 0
+        let metadata = InMemorySpotifyAuthMetadataStore(
+            clientID: "test-client-id",
+            tokenExpiration: 0
+        )
         let store = FakeTokenStore()
         store.storage[.accessToken] = "account-a-access"
         store.storage[.refreshToken] = "account-a-refresh"
@@ -1431,7 +1434,8 @@ final class SpotifyLibraryTests: XCTestCase {
         let service = SpotifyOAuthService(
             tokenStore: store,
             httpClient: http,
-            authSession: CapturingAuthSession()
+            authSession: CapturingAuthSession(),
+            metadataStore: metadata
         )
 
         // Start connecting account B; pauses on B's authorization_code token exchange.
@@ -1975,9 +1979,11 @@ final class SpotifyLibraryTests: XCTestCase {
     }
 
     func testManagerRejectsStaleExpectedSessionGenerationBeforeDispatch() async {
-        Defaults[.spotifyLibraryClientID] = "test-client-id"
-        Defaults[.spotifyLibraryTokenExpiration] = Date().timeIntervalSince1970 + 3600
-        Defaults[.spotifyLibraryGrantedScopes] = SpotifyOAuthService.scopes
+        let metadata = InMemorySpotifyAuthMetadataStore(
+            clientID: "test-client-id",
+            tokenExpiration: Date().timeIntervalSince1970 + 3600,
+            grantedScopes: SpotifyOAuthService.scopes
+        )
         let store = FakeTokenStore()
         store.storage[.accessToken] = "account-b-access"
         store.storage[.refreshToken] = "account-b-refresh"
@@ -1987,7 +1993,8 @@ final class SpotifyLibraryTests: XCTestCase {
         let manager = SpotifyLibraryManager(
             tokenStore: store,
             httpClient: http,
-            authSession: NoopAuthSession()
+            authSession: NoopAuthSession(),
+            metadataStore: metadata
         )
         let staleGeneration = manager.currentSessionGeneration + 99
 
@@ -2471,5 +2478,35 @@ final class SpotifyLibraryTests: XCTestCase {
 
         try? await Task.sleep(for: .milliseconds(120))
         XCTAssertEqual(observedShuffles.last, true, "Unconfirmed shuffle target should reconcile after hold expires")
+    }
+
+    func testUnavailablePreflightFallsBackToAppleScriptInsteadOfSwallowingClick() async {
+        let repeatController = FakeSpotifyRepeatController(canUsePlaybackAPI: true)
+        repeatController.readResult = .unavailable
+        var commands: [String] = []
+        var appleScriptRepeating = false
+
+        let controller = makeSpotifyController(
+            repeatController: repeatController,
+            commandExecutor: { command in
+                commands.append(command)
+                if command == "set repeating to true" { appleScriptRepeating = true }
+                if command == "set repeating to false" { appleScriptRepeating = false }
+            },
+            playbackInfoFetcher: { [self] in
+                self.makeAppleScriptDescriptor(isRepeating: appleScriptRepeating)
+            }
+        )
+
+        var observedModes: [RepeatMode] = []
+        let cancellable = controller.playbackStatePublisher.sink { observedModes.append($0.repeatMode) }
+        defer { cancellable.cancel() }
+
+        await controller.updatePlaybackInfo()
+        await controller.toggleRepeat()
+
+        XCTAssertTrue(repeatController.writtenCalls.isEmpty)
+        XCTAssertEqual(commands, ["set repeating to true"])
+        XCTAssertEqual(observedModes.last, .all, "Offline/auth-failed preflight must fall back to AppleScript instead of reverting to off")
     }
 }

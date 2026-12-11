@@ -16,6 +16,7 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
+import Defaults
 import Foundation
 import Security
 
@@ -77,5 +78,69 @@ struct KeychainSpotifyTokenStore: SpotifyTokenStoring {
         let status = SecItemDelete(baseQuery(for: account) as CFDictionary)
         // Nothing stored is a successful end state for a delete.
         return status == errSecItemNotFound ? errSecSuccess : status
+    }
+}
+
+/// Non-secret OAuth metadata (client ID, token expiration, granted scopes, and
+/// legacy migration slots). Production code backs this with `Defaults`; tests
+/// inject `InMemorySpotifyAuthMetadataStore` so test runs never mutate live
+/// app preferences even if interrupted mid-test.
+@MainActor
+protocol SpotifyAuthMetadataStoring: AnyObject {
+    var clientID: String { get set }
+    var tokenExpiration: Double { get set }
+    var grantedScopes: String { get set }
+    var legacyAccessToken: String { get set }
+    var legacyRefreshToken: String { get set }
+}
+
+@MainActor
+final class DefaultsSpotifyAuthMetadataStore: SpotifyAuthMetadataStoring {
+    var clientID: String {
+        get { Defaults[.spotifyLibraryClientID] }
+        set { Defaults[.spotifyLibraryClientID] = newValue }
+    }
+
+    var tokenExpiration: Double {
+        get { Defaults[.spotifyLibraryTokenExpiration] }
+        set { Defaults[.spotifyLibraryTokenExpiration] = newValue }
+    }
+
+    var grantedScopes: String {
+        get { Defaults[.spotifyLibraryGrantedScopes] }
+        set { Defaults[.spotifyLibraryGrantedScopes] = newValue }
+    }
+
+    var legacyAccessToken: String {
+        get { Defaults[.spotifyLibraryAccessToken] }
+        set { Defaults[.spotifyLibraryAccessToken] = newValue }
+    }
+
+    var legacyRefreshToken: String {
+        get { Defaults[.spotifyLibraryRefreshToken] }
+        set { Defaults[.spotifyLibraryRefreshToken] = newValue }
+    }
+}
+
+@MainActor
+final class InMemorySpotifyAuthMetadataStore: SpotifyAuthMetadataStoring {
+    var clientID: String
+    var tokenExpiration: Double
+    var grantedScopes: String
+    var legacyAccessToken: String
+    var legacyRefreshToken: String
+
+    init(
+        clientID: String = "",
+        tokenExpiration: Double = 0,
+        grantedScopes: String = "",
+        legacyAccessToken: String = "",
+        legacyRefreshToken: String = ""
+    ) {
+        self.clientID = clientID
+        self.tokenExpiration = tokenExpiration
+        self.grantedScopes = grantedScopes
+        self.legacyAccessToken = legacyAccessToken
+        self.legacyRefreshToken = legacyRefreshToken
     }
 }

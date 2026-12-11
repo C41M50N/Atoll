@@ -191,7 +191,7 @@ final class SpotifyLibraryAPI {
             path: "/me/player?additional_types=track,episode",
             expectedSessionGeneration: expectedSessionGeneration
         ) else {
-            Self.logger.debug("GET /me/player returned unavailable (no HTTP response)")
+            Self.logger.warning("GET /me/player returned unavailable (no HTTP response)")
             return .unavailable
         }
 
@@ -245,7 +245,7 @@ final class SpotifyLibraryAPI {
             path: "/me/player/devices",
             expectedSessionGeneration: expectedSessionGeneration
         ) else {
-            Self.logger.debug("GET /me/player/devices returned unavailable (no HTTP response)")
+            Self.logger.warning("GET /me/player/devices returned unavailable (no HTTP response)")
             return .unavailable
         }
 
@@ -296,7 +296,7 @@ final class SpotifyLibraryAPI {
             contentType: "application/json",
             expectedSessionGeneration: expectedSessionGeneration
         ) else {
-            Self.logger.debug("PUT /me/player (transfer) returned unavailable (no HTTP response)")
+            Self.logger.warning("PUT /me/player (transfer) returned unavailable (no HTTP response)")
             return .unavailable
         }
 
@@ -337,7 +337,7 @@ final class SpotifyLibraryAPI {
             path: path,
             expectedSessionGeneration: expectedSessionGeneration
         ) else {
-            Self.logger.debug("PUT /me/player/repeat state=\(mode.spotifyRepeatState, privacy: .public) returned unavailable (no HTTP response)")
+            Self.logger.warning("PUT /me/player/repeat state=\(mode.spotifyRepeatState, privacy: .public) returned unavailable (no HTTP response)")
             return .unavailable
         }
 
@@ -522,13 +522,19 @@ final class SpotifyLibraryAPI {
         expectedSessionGeneration: UInt64? = nil,
         scheduledRetryDeadline: Date? = nil
     ) async -> (data: Data, response: HTTPURLResponse)? {
-        guard canDispatchNow(scheduledRetryDeadline: scheduledRetryDeadline) else { return nil }
+        guard canDispatchNow(scheduledRetryDeadline: scheduledRetryDeadline) else {
+            Self.logger.warning("\(method, privacy: .public) \(path, privacy: .public) blocked by shared 429 rate-limit backoff")
+            return nil
+        }
 
         let sessionGeneration = expectedSessionGeneration ?? tokenProvider.currentSessionGeneration
         guard tokenProvider.currentSessionGeneration == sessionGeneration else { return nil }
 
-        guard let accessToken = await tokenProvider.validAccessToken(forceRefresh: false),
-              tokenProvider.currentSessionGeneration == sessionGeneration,
+        guard let accessToken = await tokenProvider.validAccessToken(forceRefresh: false) else {
+            Self.logger.warning("\(method, privacy: .public) \(path, privacy: .public) aborted: validAccessToken returned nil")
+            return nil
+        }
+        guard tokenProvider.currentSessionGeneration == sessionGeneration,
               canDispatchNow(scheduledRetryDeadline: scheduledRetryDeadline),
               let url = URL(string: "\(Self.baseURL)\(path)")
         else { return nil }
@@ -594,6 +600,7 @@ final class SpotifyLibraryAPI {
 
             return (data, httpResponse)
         } catch {
+            Self.logger.warning("\(method, privacy: .public) \(path, privacy: .public) transport error: \(error.localizedDescription, privacy: .public)")
             return nil
         }
     }

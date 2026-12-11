@@ -16,7 +16,6 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import Defaults
 import Foundation
 import Security
 
@@ -55,7 +54,10 @@ extension SpotifyRepeatControlling {
 final class SpotifyLibraryManager: ObservableObject, SpotifyRepeatControlling {
     static let shared: SpotifyLibraryManager = {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
-            return SpotifyLibraryManager(tokenStore: EphemeralSpotifyTokenStore())
+            return SpotifyLibraryManager(
+                tokenStore: EphemeralSpotifyTokenStore(),
+                metadataStore: InMemorySpotifyAuthMetadataStore()
+            )
         }
         return SpotifyLibraryManager()
     }()
@@ -68,6 +70,7 @@ final class SpotifyLibraryManager: ObservableObject, SpotifyRepeatControlling {
     @Published private(set) var error: SpotifyLibraryError?
 
     private let tokenStore: SpotifyTokenStoring
+    private let metadataStore: SpotifyAuthMetadataStoring
     private let oauth: SpotifyOAuthService
     private let api: SpotifyLibraryAPI
     /// Session generation for which Spotify explicitly returned an
@@ -84,13 +87,17 @@ final class SpotifyLibraryManager: ObservableObject, SpotifyRepeatControlling {
     init(
         tokenStore: SpotifyTokenStoring = KeychainSpotifyTokenStore(),
         httpClient: SpotifyHTTPClient = URLSessionSpotifyHTTPClient(),
-        authSession: SpotifyAuthSessionPresenting? = nil
+        authSession: SpotifyAuthSessionPresenting? = nil,
+        metadataStore: SpotifyAuthMetadataStoring? = nil
     ) {
+        let resolvedMetadataStore = metadataStore ?? DefaultsSpotifyAuthMetadataStore()
         self.tokenStore = tokenStore
+        self.metadataStore = resolvedMetadataStore
         self.oauth = SpotifyOAuthService(
             tokenStore: tokenStore,
             httpClient: httpClient,
-            authSession: authSession ?? WebAuthenticationSessionPresenter()
+            authSession: authSession ?? WebAuthenticationSessionPresenter(),
+            metadataStore: resolvedMetadataStore
         )
         self.api = SpotifyLibraryAPI(tokenProvider: oauth, httpClient: httpClient)
 
@@ -103,20 +110,20 @@ final class SpotifyLibraryManager: ObservableObject, SpotifyRepeatControlling {
     /// The Defaults copy is only cleared once the Keychain write is confirmed,
     /// so a failed write can never lose the token.
     private func migrateLegacyTokensIfNeeded() {
-        let legacyAccessToken = Defaults[.spotifyLibraryAccessToken]
+        let legacyAccessToken = metadataStore.legacyAccessToken
         if !legacyAccessToken.isEmpty,
            tokenStore.write(legacyAccessToken, account: .accessToken) == errSecSuccess {
-            Defaults[.spotifyLibraryAccessToken] = ""
+            metadataStore.legacyAccessToken = ""
         }
-        let legacyRefreshToken = Defaults[.spotifyLibraryRefreshToken]
+        let legacyRefreshToken = metadataStore.legacyRefreshToken
         if !legacyRefreshToken.isEmpty,
            tokenStore.write(legacyRefreshToken, account: .refreshToken) == errSecSuccess {
-            Defaults[.spotifyLibraryRefreshToken] = ""
+            metadataStore.legacyRefreshToken = ""
         }
     }
 
     var configuredClientID: String {
-        Defaults[.spotifyLibraryClientID].trimmingCharacters(in: .whitespacesAndNewlines)
+        metadataStore.clientID.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     // MARK: - Connect / Disconnect
@@ -154,8 +161,8 @@ final class SpotifyLibraryManager: ObservableObject, SpotifyRepeatControlling {
     func disconnect() {
         oauth.clearTokens()
         api.resetRateLimitBackoff()
-        Defaults[.spotifyLibraryAccessToken] = ""
-        Defaults[.spotifyLibraryRefreshToken] = ""
+        metadataStore.legacyAccessToken = ""
+        metadataStore.legacyRefreshToken = ""
         insufficientScopeSessionGeneration = nil
         error = nil
         refreshAuthenticationState()
@@ -293,7 +300,7 @@ final class SpotifyLibraryManager: ObservableObject, SpotifyRepeatControlling {
             return
         }
 
-        let grantedScopes = Defaults[.spotifyLibraryGrantedScopes]
+        let grantedScopes = metadataStore.grantedScopes
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if grantedScopes.isEmpty {
             needsReconnectForPlaybackScopes = false

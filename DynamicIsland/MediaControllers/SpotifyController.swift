@@ -1173,35 +1173,14 @@ class SpotifyController: MediaControllerProtocol {
                 let command = self.prepareAppleScriptFallback(finalDesiredTarget: effectiveDesired)
                 return .fallbackAppleScript(command)
 
-            case .insufficientScope, .forbidden:
+            case .insufficientScope, .forbidden, .unavailable:
+                // No PUT was sent yet; falling back to local AppleScript keeps
+                // repeat working (off <-> all) even when offline, rate-limited,
+                // or when token refresh fails.
                 self.clearVerifiedSession()
                 Self.repeatLogger.warning("Preflight falling back to AppleScript: readResult=\(String(describing: readResult), privacy: .public)")
                 let command = self.prepareAppleScriptFallback(finalDesiredTarget: effectiveDesired)
                 return .fallbackAppleScript(command)
-
-            case .unavailable:
-                let capturedRepeatGeneration = self.repeatRequestGeneration
-                self.desiredRepeatTarget = nil
-                self.desiredRepeatSessionGeneration = nil
-                self.pendingProvisionalClickCount = 0
-                self.pendingProvisionalClickSessionGeneration = nil
-                self.repeatWriteWorkerTask = nil
-                let now = Date()
-                if now < self.lastConfirmedRepeatHoldUntil {
-                    self.confirmedRepeatHold = ConfirmedRepeatHold(
-                        target: self.lastConfirmedRepeatMode,
-                        holdUntil: self.lastConfirmedRepeatHoldUntil
-                    )
-                } else {
-                    self.confirmedRepeatHold = nil
-                }
-                var reverted = self.playbackState
-                reverted.repeatMode = self.lastConfirmedRepeatMode
-                self.playbackState = reverted
-                return .reconcileUnavailable(
-                    repeatGeneration: capturedRepeatGeneration,
-                    sessionGeneration: expectedSession
-                )
             }
         }
     }

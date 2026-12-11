@@ -17,8 +17,8 @@
  */
 
 import CryptoKit
-import Defaults
 import Foundation
+import os
 import Security
 
 /// Narrow view of the OAuth service for consumers that only need a bearer
@@ -43,6 +43,7 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
     private static let callbackScheme = "atoll-spotify"
     private static let authorizeURL = URL(string: "https://accounts.spotify.com/authorize")!
     private static let tokenURL = URL(string: "https://accounts.spotify.com/api/token")!
+    private static let logger = os.Logger(subsystem: "com.Ebullioscopic.Atoll", category: "SpotifyRepeat")
 
     static func hasPlaybackScopes(in scopeString: String) -> Bool {
         let granted = Set(scopeString.split(whereSeparator: \.isWhitespace).map(String.init))
@@ -73,6 +74,7 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
     private let tokenStore: SpotifyTokenStoring
     private let httpClient: SpotifyHTTPClient
     private let authSession: SpotifyAuthSessionPresenting
+    private let metadataStore: SpotifyAuthMetadataStoring
 
     /// Spotify rotates the refresh token on every exchange, so concurrent
     /// refreshes must share a single in-flight request.
@@ -82,11 +84,13 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
     init(
         tokenStore: SpotifyTokenStoring,
         httpClient: SpotifyHTTPClient,
-        authSession: SpotifyAuthSessionPresenting
+        authSession: SpotifyAuthSessionPresenting,
+        metadataStore: SpotifyAuthMetadataStoring? = nil
     ) {
         self.tokenStore = tokenStore
         self.httpClient = httpClient
         self.authSession = authSession
+        self.metadataStore = metadataStore ?? DefaultsSpotifyAuthMetadataStore()
     }
 
     // MARK: - Authorization
@@ -170,8 +174,8 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
         refreshTaskSessionGeneration = nil
         tokenStore.delete(.accessToken)
         tokenStore.delete(.refreshToken)
-        Defaults[.spotifyLibraryTokenExpiration] = 0
-        Defaults[.spotifyLibraryGrantedScopes] = ""
+        metadataStore.tokenExpiration = 0
+        metadataStore.grantedScopes = ""
     }
 
     // MARK: - Tokens
@@ -183,7 +187,7 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
         if !forceRefresh,
            let cachedToken = tokenStore.read(.accessToken),
            !cachedToken.isEmpty,
-           Defaults[.spotifyLibraryTokenExpiration] > Date().timeIntervalSince1970 + Self.expiryLeeway {
+           metadataStore.tokenExpiration > Date().timeIntervalSince1970 + Self.expiryLeeway {
             return cachedToken
         }
 
@@ -194,9 +198,15 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
 
         guard let refreshToken = tokenStore.read(.refreshToken),
               !refreshToken.isEmpty
-        else { return nil }
+        else {
+            Self.logger.warning("validAccessToken: missing refresh token in store")
+            return nil
+        }
         let clientID = configuredClientID
-        guard !clientID.isEmpty else { return nil }
+        guard !clientID.isEmpty else {
+            Self.logger.warning("validAccessToken: missing configured client ID")
+            return nil
+        }
 
         let task = Task<String?, Never> { [weak self] in
             guard let self else { return nil }
@@ -215,6 +225,7 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
                 else { return nil }
                 return self.tokenStore.read(.accessToken)
             } catch {
+                Self.logger.warning("Token refresh failed: \(error.localizedDescription, privacy: .public)")
                 return nil
             }
         }
@@ -229,7 +240,7 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
     }
 
     private var configuredClientID: String {
-        Defaults[.spotifyLibraryClientID].trimmingCharacters(in: .whitespacesAndNewlines)
+        metadataStore.clientID.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private enum Grant {
@@ -284,7 +295,9 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
         }
 
         guard (200..<300).contains(httpResponse.statusCode) else {
-            throw tokenError(from: data, grant: grant, expectedSessionGeneration: expectedSessionGeneration)
+            let err = tokenError(from: data, grant: grant, expectedSessionGeneration: expectedSessionGeneration)
+            Self.logger.warning("POST /api/token (\(String(describing: grant), privacy: .public)) -> HTTP \(httpResponse.statusCode): \(err.localizedDescription, privacy: .public)")
+            throw err
         }
 
         let token = try JSONDecoder().decode(TokenResponse.self, from: data)
@@ -301,11 +314,11 @@ final class SpotifyOAuthService: SpotifyTokenProviding {
         }
         if let grantedScope = token.scope?.trimmingCharacters(in: .whitespacesAndNewlines),
            !grantedScope.isEmpty {
-            Defaults[.spotifyLibraryGrantedScopes] = grantedScope
+            metadataStore.grantedScopes = grantedScope
         } else if grant == .authorizationCode {
-            Defaults[.spotifyLibraryGrantedScopes] = Self.scopes
+            metadataStore.grantedScopes = Self.scopes
         }
-        Defaults[.spotifyLibraryTokenExpiration] = Date().timeIntervalSince1970 + token.expiresIn
+        metadataStore.tokenExpiration = Date().timeIntervalSince1970 + token.expiresIn
         onTokenStateChange?()
     }
 
