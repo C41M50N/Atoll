@@ -18,6 +18,7 @@
 
 import Defaults
 import Foundation
+import os
 import Security
 
 enum SpotifyTokenAccount: String {
@@ -36,19 +37,64 @@ protocol SpotifyTokenStoring: Sendable {
 
 /// Keychain-backed storage for the OAuth token pair. The client ID and token
 /// expiration are not secrets and stay in Defaults.
-struct KeychainSpotifyTokenStore: SpotifyTokenStoring {
-    private static let service = "com.Ebullioscopic.Atoll.SpotifyLibrary"
+///
+/// Stores both tokens in a single Keychain item and caches them in memory after
+/// the first read so routine Spotify API calls do not hit `SecItemCopyMatching`
+/// repeatedly or trigger multiple ACL prompts.
+final class KeychainSpotifyTokenStore: SpotifyTokenStoring, @unchecked Sendable {
+    private static let combinedAccount = "spotify-library-tokens"
 
-    private func baseQuery(for account: SpotifyTokenAccount) -> [String: Any] {
+    private struct TokenPair: Codable {
+        var accessToken: String?
+        var refreshToken: String?
+
+        var isEmpty: Bool {
+            (accessToken ?? "").isEmpty && (refreshToken ?? "").isEmpty
+        }
+
+        subscript(account: SpotifyTokenAccount) -> String? {
+            get {
+                switch account {
+                case .accessToken: return accessToken
+                case .refreshToken: return refreshToken
+                }
+            }
+            set {
+                switch account {
+                case .accessToken: accessToken = newValue
+                case .refreshToken: refreshToken = newValue
+                }
+            }
+        }
+    }
+
+    private struct CacheState {
+        var hasLoaded = false
+        var pair = TokenPair()
+    }
+
+    private let service: String
+    private let cache = OSAllocatedUnfairLock(initialState: CacheState())
+
+    init(service: String? = nil) {
+        if let service, !service.isEmpty {
+            self.service = service
+        } else {
+            let bundleID = Bundle.main.bundleIdentifier ?? "com.Ebullioscopic.Atoll"
+            self.service = "\(bundleID).SpotifyLibrary"
+        }
+    }
+
+    private func baseQuery(accountName: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.service,
-            kSecAttrAccount as String: account.rawValue
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: accountName
         ]
     }
 
-    func read(_ account: SpotifyTokenAccount) -> String? {
-        var query = baseQuery(for: account)
+    private func readRawData(accountName: String) -> Data? {
+        var query = baseQuery(accountName: accountName)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
@@ -56,28 +102,110 @@ struct KeychainSpotifyTokenStore: SpotifyTokenStoring {
         guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
               let data = item as? Data
         else { return nil }
-        return String(data: data, encoding: .utf8)
+        return data
     }
 
     @discardableResult
-    func write(_ value: String, account: SpotifyTokenAccount) -> OSStatus {
-        let data = Data(value.utf8)
+    private func writeRawData(_ data: Data, accountName: String) -> OSStatus {
         let update = [kSecValueData as String: data]
-        let status = SecItemUpdate(baseQuery(for: account) as CFDictionary, update as CFDictionary)
+        let status = SecItemUpdate(baseQuery(accountName: accountName) as CFDictionary, update as CFDictionary)
         guard status == errSecItemNotFound else {
             return status
         }
-        var attributes = baseQuery(for: account)
+        var attributes = baseQuery(accountName: accountName)
         attributes[kSecValueData as String] = data
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
         return SecItemAdd(attributes as CFDictionary, nil)
     }
 
     @discardableResult
-    func delete(_ account: SpotifyTokenAccount) -> OSStatus {
-        let status = SecItemDelete(baseQuery(for: account) as CFDictionary)
-        // Nothing stored is a successful end state for a delete.
+    private func deleteRawItem(accountName: String) -> OSStatus {
+        let status = SecItemDelete(baseQuery(accountName: accountName) as CFDictionary)
         return status == errSecItemNotFound ? errSecSuccess : status
+    }
+
+    private func loadPairIfNeeded() -> TokenPair {
+        let cached: TokenPair? = cache.withLock { state in
+            state.hasLoaded ? state.pair : nil
+        }
+        if let cached {
+            return cached
+        }
+
+        let loaded: TokenPair
+        if let data = readRawData(accountName: Self.combinedAccount),
+           let decoded = try? JSONDecoder().decode(TokenPair.self, from: data) {
+            loaded = decoded
+        } else {
+            // Migrate seamlessly from the earlier two-item Keychain layout.
+            let legacyAccess = readRawData(accountName: SpotifyTokenAccount.accessToken.rawValue)
+                .flatMap { String(data: $0, encoding: .utf8) }
+            let legacyRefresh = readRawData(accountName: SpotifyTokenAccount.refreshToken.rawValue)
+                .flatMap { String(data: $0, encoding: .utf8) }
+            let migrated = TokenPair(accessToken: legacyAccess, refreshToken: legacyRefresh)
+            if !migrated.isEmpty,
+               let encoded = try? JSONEncoder().encode(migrated),
+               writeRawData(encoded, accountName: Self.combinedAccount) == errSecSuccess {
+                deleteRawItem(accountName: SpotifyTokenAccount.accessToken.rawValue)
+                deleteRawItem(accountName: SpotifyTokenAccount.refreshToken.rawValue)
+            }
+            loaded = migrated
+        }
+
+        cache.withLock { state in
+            if !state.hasLoaded {
+                state.pair = loaded
+                state.hasLoaded = true
+            }
+        }
+        return cache.withLock { $0.pair }
+    }
+
+    func read(_ account: SpotifyTokenAccount) -> String? {
+        loadPairIfNeeded()[account]
+    }
+
+    @discardableResult
+    func write(_ value: String, account: SpotifyTokenAccount) -> OSStatus {
+        var nextPair = loadPairIfNeeded()
+        nextPair[account] = value
+        guard let encoded = try? JSONEncoder().encode(nextPair) else {
+            return errSecParam
+        }
+        let status = writeRawData(encoded, accountName: Self.combinedAccount)
+        if status == errSecSuccess {
+            cache.withLock { state in
+                state.pair = nextPair
+                state.hasLoaded = true
+            }
+        }
+        return status
+    }
+
+    @discardableResult
+    func delete(_ account: SpotifyTokenAccount) -> OSStatus {
+        var nextPair = loadPairIfNeeded()
+        nextPair[account] = nil
+
+        let status: OSStatus
+        if nextPair.isEmpty {
+            status = deleteRawItem(accountName: Self.combinedAccount)
+            deleteRawItem(accountName: SpotifyTokenAccount.accessToken.rawValue)
+            deleteRawItem(accountName: SpotifyTokenAccount.refreshToken.rawValue)
+        } else if let encoded = try? JSONEncoder().encode(nextPair) {
+            status = writeRawData(encoded, accountName: Self.combinedAccount)
+            deleteRawItem(accountName: account.rawValue)
+        } else {
+            status = errSecParam
+        }
+
+        if status == errSecSuccess {
+            cache.withLock { state in
+                state.pair = nextPair
+                state.hasLoaded = true
+            }
+        }
+        return status
     }
 }
 
